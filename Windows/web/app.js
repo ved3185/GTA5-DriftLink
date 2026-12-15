@@ -21,7 +21,7 @@ const statusText = byId("status");
 const setup = byId("setup");
 const tuning = byId("tuning");
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-const defaults = {range: 180, speed: 4, curve: 1, dead: 4, stickDead: 5, invert: false, haptics: true, gameVibration: true, rumblePower: 75,
+const defaults = {range: 180, speed: 4, curve: 1, dead: 4, stickDead: 5, invert: false, haptics: true, gameVibration: true, rumblePower: 75, rumbleFrequency: 18, wheelSensitivity: 125,
   throttle: "rt", brake: "lt", camera: "view", handbrake: "rb", clutch: "lb", shiftDown: "x", shiftUp: "b"};
 const labels = {up: "Up", down: "Down", left: "Left", right: "Right", menu: "Menu", view: "View",
   ls: "L3", rs: "R3", lb: "LB", rb: "RB", a: "A", b: "B", x: "X", y: "Y"};
@@ -29,7 +29,7 @@ const mappings = {...labels, lt: "LT", rt: "RT"};
 const profiles = Object.assign(Object.create(null), {street: {...defaults}, sim: {...defaults, range: 900, curve: 1.6, speed: 1.5},
   custom: {...defaults}});
 const builtIn = new Set(Object.keys(profiles));
-const limits = {range: [30, 900], speed: [1.5, 12], curve: [0.7, 1.6], dead: [0, 20], stickDead: [0, 20], rumblePower: [0, 100]};
+const limits = {range: [30, 900], speed: [1.5, 12], curve: [0.7, 1.6], dead: [0, 20], stickDead: [0, 20], rumblePower: [0, 100], rumbleFrequency: [6, 30], wheelSensitivity: [50, 250]};
 let selectedProfile = "street";
 
 function readProfile(data) {
@@ -72,6 +72,8 @@ let lastDiagram = null;
 let diagramSentAt = 0;
 let displayAt = 0;
 let connectionLabel = "";
+let relayLink = null;
+let smartInvite = "";
 let lastRumbleRevision = -1;
 let rumbleValues = [0, 0, 0];
 let rumbleSupported = false;
@@ -105,7 +107,7 @@ function buzz(duration = 16) {
 }
 
 function stopGameRumble() {
-  if (nativeMotorKey) android?.gameRumble?.(0, 0, 0);
+  if (nativeMotorKey) android?.gameRumble?.(0, 0, 0, settings.rumbleFrequency);
   nativeMotorKey = "";
   nativeMotorAt = 0;
   rumbleIndicator.hidden = true;
@@ -126,10 +128,10 @@ function acceptRumble(motors) {
   controls.classList.add("rumbling");
   // Refresh the finite native vibration envelope even when the motor levels
   // have not changed. No vibration can continue after acknowledgements stop.
-  const key = motors[0] + ":" + motors[1] + ":" + settings.rumblePower;
+  const key = motors[0] + ":" + motors[1] + ":" + settings.rumblePower + ":" + settings.rumbleFrequency;
   const now = performance.now();
   if (key !== nativeMotorKey || now - nativeMotorAt >= 65) {
-    android?.gameRumble?.(motors[0], motors[1], settings.rumblePower);
+    android?.gameRumble?.(motors[0], motors[1], settings.rumblePower, settings.rumbleFrequency);
     nativeMotorKey = key;
     nativeMotorAt = now;
   }
@@ -369,7 +371,7 @@ function render(next) {
     }, (event, entry) => {
       const angle = wheelAngle(event);
       const delta = (angle - entry.rotation + 540) % 360 - 180;
-      entry.wheel = clamp(entry.wheel + delta / (settings.range / 2), -1, 1);
+      entry.wheel = clamp(entry.wheel + delta / (settings.range / 2) * settings.wheelSensitivity / 100, -1, 1);
       entry.rotation = angle;
     });
   } else {
@@ -465,7 +467,9 @@ function receiveAngle(angle) {
   }
   if (previousAngle !== null) {
     const delta = (angle - previousAngle + 540) % 360 - 180;
-    degrees = clamp(degrees + delta, -settings.range / 2, settings.range / 2);
+    const sensitivity = layout === "wheel" ? settings.wheelSensitivity / 100 : 1;
+    const lock = settings.range / 2 / sensitivity;
+    degrees = clamp(degrees + delta, -lock, lock);
   }
   previousAngle = angle;
   sensorAt = performance.now();
@@ -513,7 +517,8 @@ function getFrame(now) {
   }
   if (layout !== "gamepad") {
     const fresh = tilt && now - sensorAt < 500 && previousAngle !== null;
-    const raw = wheel ?? (fresh ? degrees / (settings.range / 2) * (settings.invert ? -1 : 1) : 0);
+    const sensitivity = layout === "wheel" ? settings.wheelSensitivity / 100 : 1;
+    const raw = wheel ?? (fresh ? clamp(degrees / (settings.range / 2) * sensitivity * (settings.invert ? -1 : 1), -1, 1) : 0);
     const dead = settings.dead / 100;
     const desired = Math.sign(raw) * Math.pow(Math.max(0, (Math.abs(raw) - dead) / (1 - dead)), settings.curve);
     // Adaptive smoothing: fine movements stay steady, deliberate turns respond immediately.
@@ -591,6 +596,10 @@ async function keepAwake() {
 
 function release(message) {
   const session = token;
+  const previousRelay = relayLink;
+  relayLink = null;
+  if (previousRelay) previousRelay.close();
+  smartInvite = "";
   token = "";
   stopGameRumble();
   lastRumbleRevision = -1;
@@ -602,7 +611,7 @@ function release(message) {
   android?.closeInput?.();
   clearInputs();
   wakeLock?.release().catch(() => {});
-  if (session) void post("/release", {}, session).catch(() => {});
+  if (session && !previousRelay) void post("/release", {}, session).catch(() => {});
   status(message);
 }
 
@@ -614,6 +623,11 @@ function suspend() {
   wakeLock?.release().catch(() => {});
   if (!token) return;
   const seq = ++sequence;
+  if (relayLink) {
+    relayLink.suspend(seq);
+    status("Paused · will reconnect");
+    return;
+  }
   if (udp) {
     const frame = neutralFrame();
     delete frame.diagram;
@@ -631,6 +645,7 @@ function resume() {
   lastUdpAck = 0;
   lastContact = performance.now();
   udpStarted = lastContact;
+  if (relayLink) relayLink.open();
   if (token) {
     status("Reconnecting…");
     void keepAwake();
@@ -675,6 +690,91 @@ function currentFrame(now) {
   return frame;
 }
 
+function recordSent(frame, now) {
+  sentFrames.set(frame.seq, now);
+  while (sentFrames.size > 160) sentFrames.delete(sentFrames.keys().next().value);
+}
+
+function activateRelay(invitation) {
+  // The browser controller must run on its relay's trusted HTTPS origin.
+  // The native controller uses its own packaged secure origin instead.
+  if (!android) {
+    try {
+      const url = new URL(invitation.trim());
+      if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1","localhost"].includes(url.hostname)))
+        throw new Error("Use an HTTPS invitation.");
+      if (url.origin !== location.origin) {
+        const parts = new URLSearchParams(url.hash.slice(1));
+        if (url.username || url.password || url.search || url.pathname !== "/" ||
+            !/^[A-Za-z0-9_-]{22}$/.test(parts.get("room") || "") ||
+            !/^[A-Za-z0-9_-]{43}$/.test(parts.get("key") || "")) throw new Error("Invalid invitation.");
+        release("Opening relay controller…");
+        location.href = url.href;
+        return true;
+      }
+    } catch(error) {
+      byId("pairError").textContent = error.message;
+      return false;
+    }
+  }
+  release("Connecting via relay…");
+  let link;
+  try {
+    link = new DriftlinkRelay(invitation, {
+      state(message) {
+        if (relayLink !== link) return;
+        token = "";
+        sentFrames.clear();
+        stopGameRumble();
+        status(message);
+        if (setup.open) byId("pairError").textContent = message;
+      },
+      welcome(message) {
+        if (relayLink !== link) return;
+        clearInputs();
+        suspended = document.hidden;
+        token = message.session;
+        sequence = 0;
+        generation++;
+        lastRumbleRevision = -1;
+        rumbleValues = [0,0,0];
+        rumbleSupported = Boolean(message.rumble_available);
+        outputMode = message.output || "xbox";
+        lastDiagram = null;
+        lastContact = performance.now();
+        sentFrames.clear();
+        if (setup.open) setup.close();
+        status("Connected · Relay",true);
+        android?.setImmersive?.(true);
+        if (outputMode === "wheel" && layout === "gamepad") render("drive");
+        void keepAwake();
+      },
+      ack(message) {
+        if (relayLink !== link || token !== message.session || suspended) return;
+        const started = sentFrames.get(message.seq);
+        if (started === undefined) return;
+        for (const seq of sentFrames.keys()) if (seq <= message.seq) sentFrames.delete(seq);
+        contact("Relay",started);
+        acceptRumble(message.rumble);
+      },
+      failure(message) {
+        if (relayLink !== link) return;
+        release("Relay disconnected");
+        if (!setup.open) setup.showModal();
+        byId("pairError").textContent = message;
+      }
+    });
+    relayLink = link;
+    link.open();
+    byId("pairError").textContent = "Waiting for the PC to authenticate…";
+    return true;
+  } catch(error) {
+    byId("pairError").textContent = error.message || "Invalid invitation.";
+    if (!setup.open) setup.showModal();
+    return false;
+  }
+}
+
 async function pumpInput() {
   if (document.hidden || suspended || setup.open) return;
   const now = performance.now();
@@ -685,12 +785,26 @@ async function pumpInput() {
   const session = token;
   const activeGeneration = generation;
   const frame = currentFrame(now);
+  if (relayLink) {
+    recordSent(frame,now);
+    relayLink.offer(frame);
+    if (now - lastContact > 450) {
+      status("Reconnecting via relay…");
+      stopGameRumble();
+    }
+    if (now - lastContact > 2200) relayLink.reconnect();
+    return;
+  }
+  if (smartInvite && now - lastContact > 1800) {
+    const invitation = smartInvite;
+    activateRelay(invitation);
+    return;
+  }
   if (udp) {
     const packet = JSON.stringify({...frame, driftlink: 22, session});
     const offered = android.sendInput(packet);
     if (offered) {
-      sentFrames.set(frame.seq, now);
-      while (sentFrames.size > 160) sentFrames.delete(sentFrames.keys().next().value);
+      recordSent(frame,now);
       if (now - (lastUdpAck || udpStarted) < 350) return;
     }
   }
@@ -735,6 +849,13 @@ byId("pairing").onsubmit = async event => {
   const submit = event.submitter;
   submit.disabled = true;
   byId("pairError").textContent = "";
+  const mode = byId("connectionMode").value;
+  const invitation = byId("relayInvite").value.trim();
+  if (mode === "relay" || (mode === "smart" && invitation && !pin.value)) {
+    activateRelay(invitation);
+    submit.disabled = false;
+    return;
+  }
   try {
     if (android) {
       const raw = byId("pcAddress").value.trim();
@@ -743,6 +864,8 @@ byId("pairing").onsubmit = async event => {
           parsed.username || parsed.password || parsed.search || parsed.hash ||
           !["http:", "https:"].includes(parsed.protocol)) throw new Error("Use the PC's local IPv4 address.");
       endpoint = parsed.protocol + "//" + parsed.hostname + ":" + (parsed.port || "8765");
+      const isVpnAddress = /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./.test(parsed.hostname);
+      android.setVpnMode?.(mode === "vpn" || (mode === "smart" && isVpnAddress));
     }
     const response = await post("/pair", {pin: pin.value, name: android ? "Android" : "Browser"});
     if (!response.ok) {
@@ -751,6 +874,7 @@ byId("pairing").onsubmit = async event => {
     }
     const paired = await response.json();
     token = paired.token;
+    smartInvite = mode === "smart" ? invitation : "";
     lastRumbleRevision = -1;
     rumbleValues = [0, 0, 0];
     rumbleSupported = Boolean(paired.rumble_available);
@@ -777,13 +901,15 @@ byId("pairing").onsubmit = async event => {
     if (outputMode === "wheel" && layout === "gamepad") render("drive");
     void keepAwake();
   } catch {
-    byId("pairError").textContent = "PC unavailable. Check your Wi-Fi and keep Driftlink open.";
+    if (mode === "smart" && invitation) activateRelay(invitation);
+    else byId("pairError").textContent = "PC unavailable. Check your Wi-Fi or choose VPN / Internet relay.";
   } finally {
     submit.disabled = false;
   }
 };
 
 byId("preview").onclick = () => {
+  if (relayLink) release("Preview mode");
   setup.close();
   status("Preview mode");
   android?.setImmersive?.(true);
@@ -848,8 +974,49 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("pagehide", suspend);
 window.driftlinkPause = suspend;
 window.driftlinkResume = resume;
+function updateConnectionMode() {
+  const mode = byId("connectionMode").value;
+  const useRelay = mode === "relay";
+  byId("nativeConnect").hidden = !android || useRelay;
+  byId("pinFields").hidden = useRelay;
+  byId("pin").required = mode !== "relay" && mode !== "smart";
+  byId("pin").disabled = useRelay;
+  byId("relayFields").hidden = !(useRelay || mode === "smart");
+  byId("discover").hidden = mode === "vpn";
+  byId("connectionHelp").textContent = useRelay
+    ? "Paste the invitation copied from the PC connection options."
+    : mode === "vpn" ? "Connect both devices to your trusted private VPN. Enter the PC's 100.x address."
+    : mode === "smart" ? "Try the local or VPN address first. Add an invitation for automatic relay recovery."
+    : "Use the pairing code and local Wi-Fi, hotspot or USB address shown on your PC.";
+}
+
+byId("connectionMode").onchange = updateConnectionMode;
+function loadInvitationFromHash() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  if (!fragment.has("room") || !fragment.has("key")) return;
+  byId("relayInvite").value = location.href;
+  byId("connectionMode").value = "relay";
+  if (!android) history.replaceState(null,"",location.pathname);
+  updateConnectionMode();
+  if (!setup.open && token) {
+    release("Ready to pair");
+    setup.showModal();
+  }
+}
+loadInvitationFromHash();
+window.addEventListener("hashchange",loadInvitationFromHash);
+updateConnectionMode();
+if (!android) {
+  for (const option of byId("connectionMode").options) {
+    if (["vpn","smart"].includes(option.value)) option.hidden = true;
+  }
+  // Browser controllers can re-open pairing rather than forcing a reload.
+  connect.hidden = false;
+  connect.onclick = () => { release("Ready to pair"); setup.showModal(); };
+}
+
 if (android) {
-  byId("nativeConnect").hidden = false;
+  updateConnectionMode();
   connect.hidden = false;
   pinScreen.hidden = false;
   pinScreen.onclick = () => android.screenPin();
@@ -906,6 +1073,8 @@ function showSettings() {
   }
   byId("rangeValue").value = `${settings.range}°`;
   byId("rumbleValue").value = `${settings.rumblePower}%`;
+  byId("rumbleFrequencyValue").value = `${settings.rumbleFrequency} Hz`;
+  byId("wheelSensitivityValue").value = `${settings.wheelSensitivity}%`;
   byId("vibrationInfo").textContent = android?.vibrationAvailable?.() === false
     ? "Your device does not have a vibrator."
     : !android?.gameRumble ? "Game vibration is available in the installed Android app."
@@ -924,7 +1093,9 @@ for (const [key, initial] of Object.entries(defaults)) {
       typeof initial === "number" ? Number(field.value) : field.value;
     byId("rangeValue").value = `${settings.range}°`;
     byId("rumbleValue").value = `${settings.rumblePower}%`;
-    if (key === "gameVibration" || key === "rumblePower") {
+    byId("rumbleFrequencyValue").value = `${settings.rumbleFrequency} Hz`;
+    byId("wheelSensitivityValue").value = `${settings.wheelSensitivity}%`;
+    if (key === "gameVibration" || key === "rumblePower" || key === "rumbleFrequency") {
       if (!settings.gameVibration || !settings.rumblePower) stopGameRumble();
       else if (token && performance.now() - lastContact < 250) acceptRumble(rumbleValues);
     }
@@ -936,7 +1107,7 @@ byId("testVibration").onclick = () => {
     byId("vibrationInfo").textContent = "Increase vibration strength to test.";
     return;
   }
-  if (android?.testVibration) android.testVibration(settings.rumblePower);
+  if (android?.testVibration) android.testVibration(settings.rumblePower, settings.rumbleFrequency);
   else navigator.vibrate?.([90, 45, 150]);
 };
 byId("profile").onchange = event => {

@@ -6,9 +6,11 @@
 <meta name="theme-color" content="#05091a">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="icon" href="/icon.svg">
-<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/apple-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <link rel="stylesheet" href="/style.css">
 <title>Driftlink Controller</title>
+<script src="/relay.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
 <body>
@@ -36,7 +38,8 @@
 <dialog id="setup">
   <form id="pairing">
     <h1>Pair with your PC</h1>
-    <p>Enter the eight-digit code shown in your Driftlink window.</p>
+    <label>Connection <select id="connectionMode"><option value="local">Local Wi-Fi / USB</option><option value="vpn">Private VPN</option><option value="relay">Internet relay</option><option value="smart">Smart connect</option></select></label>
+    <p id="connectionHelp">Use the pairing code shown in your Driftlink window.</p>
     <div id="nativeConnect" hidden>
       <div class="actions"><button type="button" id="discover">Find my PC</button></div>
       <div id="pcList" aria-label="Discovered PCs"></div>
@@ -44,8 +47,12 @@
       <input id="pcAddress" type="text" inputmode="url" placeholder="192.168.1.50:8765" autocomplete="off" autocapitalize="off" spellcheck="false">
       <p id="discoveryStatus" class="caption" role="status"></p>
     </div>
-    <label for="pin">Pairing code</label>
-    <input id="pin" type="text" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" required autocomplete="off">
+    <div id="pinFields"><label for="pin">Pairing code</label>
+    <input id="pin" type="text" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" required autocomplete="off"></div>
+    <div id="relayFields" hidden>
+      <label for="relayInvite">Private invitation</label>
+      <input id="relayInvite" type="text" inputmode="url" placeholder="Paste your PC's private relay link" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </div>
     <p id="pairError" role="alert"></p>
     <div class="actions"><button type="submit">Connect</button><button type="button" id="preview">Preview controls</button></div>
   </form>
@@ -59,6 +66,7 @@
     <label>Lock-to-lock angle <output id="rangeValue"></output><input id="range" type="range" min="30" max="900" step="5"></label>
     <label>Steering speed <select id="speed"><option value="1.5">Slow</option><option value="4">Normal</option><option value="12">Fast</option></select></label>
     <label>Steering curve <select id="curve"><option value="0.7">Responsive</option><option value="1">Linear</option><option value="1.6">Precise</option></select></label>
+    <label>Wheel sensitivity <output id="wheelSensitivityValue">125%</output><input id="wheelSensitivity" type="range" min="50" max="250" step="5"></label>
     <label>Steering dead zone <input id="dead" type="range" min="0" max="20" step="1"></label>
     <label>Thumbstick dead zone <input id="stickDead" type="range" min="0" max="20" step="1"></label>
     <label class="check"><input id="invert" type="checkbox"> Reverse tilt direction</label>
@@ -67,6 +75,7 @@
       <label class="check"><input id="haptics" type="checkbox"> Touch feedback</label>
       <label class="check"><input id="gameVibration" type="checkbox"> Game vibration (Xbox output)</label>
       <label>Vibration strength <output id="rumbleValue">75%</output><input id="rumblePower" type="range" min="0" max="100" step="5"></label>
+      <label>Light-motor pulse frequency <output id="rumbleFrequencyValue">18 Hz</output><input id="rumbleFrequency" type="range" min="6" max="30" step="1"></label>
       <button id="testVibration" type="button">Test phone vibration</button>
       <p id="vibrationInfo" class="caption" role="status"></p>
     </fieldset>

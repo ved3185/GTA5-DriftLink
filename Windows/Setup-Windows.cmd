@@ -9,7 +9,7 @@ if not errorlevel 1 (
 )
 if errorlevel 1 goto failed
 set "VGAMEPAD_SKIP_VIGEMBUS_INSTALL=true"
-".venv\Scripts\python.exe" -m pip install vgamepad==0.2.0 qrcode==8.2
+".venv\Scripts\python.exe" -m pip install vgamepad==0.2.0 qrcode==8.2 "cryptography>=44" websockets==16.0
 if errorlevel 1 goto failed
 echo.
 echo Setup finished. Run Start-Driftlink.cmd.

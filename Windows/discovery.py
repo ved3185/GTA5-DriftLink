@@ -11,7 +11,7 @@ LOCAL_NETWORKS = tuple(map(ipaddress.ip_network, (
 
 
 def listen(stop, port, tls, name, bind="0.0.0.0", report=lambda _: None,
-           receive_input=None, ready=lambda _: None):
+           receive_input=None, ready=lambda _: None, overlay=False):
     payload = json.dumps({"driftlink": 2, "port": port, "tls": tls, "name": name[:64]}).encode()
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
@@ -23,9 +23,12 @@ def listen(stop, port, tls, name, bind="0.0.0.0", report=lambda _: None,
                     message, peer = connection.recvfrom(65535)
                 except socket.timeout:
                     continue
-                if not any(ipaddress.ip_address(peer[0]) in network for network in LOCAL_NETWORKS):
+                address = ipaddress.ip_address(peer[0])
+                local = any(address in network for network in LOCAL_NETWORKS)
+                private_overlay = overlay and address in ipaddress.ip_network("100.64.0.0/10")
+                if not local and not private_overlay:
                     continue
-                reply = payload if message == QUERY else (
+                reply = payload if message == QUERY and local else (
                     receive_input(message) if receive_input and len(message) <= 2048 else None)
                 if reply:
                     try:

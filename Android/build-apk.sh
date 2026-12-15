@@ -11,7 +11,7 @@ platform="${ANDROID_PLATFORM_JAR:-$sdk/platforms/android-35/android.jar}"
 temp="$(mktemp -d)"
 trap 'rm -rf -- "$temp"' EXIT
 mkdir -p "$temp/classes" "$temp/dex" "$temp/assets/web"
-cp "$here"/../Windows/web/{index.html,app.js,style.css,icon.svg} "$temp/assets/web/"
+cp "$here"/../Windows/web/{index.html,app.js,relay.js,style.css,icon.svg,manifest.webmanifest,apple-icon.png} "$temp/assets/web/"
 "$bt/aapt2" compile --dir "$here/src/main/res" -o "$temp/resources.zip"
 "$bt/aapt2" link --manifest "$here/src/main/AndroidManifest.xml" -I "$platform" \
   -A "$temp/assets" -o "$temp/resources.apk" "$temp/resources.zip"

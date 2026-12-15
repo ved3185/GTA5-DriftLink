@@ -1,6 +1,9 @@
 """Driftlink LAN receiver and Xbox 360 output."""
 import argparse
 import hmac
+import ipaddress
+import shutil
+import subprocess
 import json
 import secrets
 import socket
@@ -144,6 +147,27 @@ class Controller:
             self.rumble_test_until = time.monotonic() + 0.55
             return 200, {"ok": True}
 
+    def _pair_locked(self, name, now):
+        self.output.write(NEUTRAL)
+        self.error = ""
+        self.diagram = []
+        self.output.reset_motors()
+        self.rumble_test_until = 0
+        self.name = str(name)[:48]
+        self.token = secrets.token_urlsafe(32)
+        self.last_seen = now
+        self.last_sequence = -1
+        self.transport = ""
+        self.active = True
+        return {"token": self.token, "output": self.output.mode,
+                "udp_port": self.udp_port, "rumble_available": self.output.rumble_available,
+                "rumble": self.feedback(now)}
+
+    def pair_authorized(self, name):
+        # Only called after the relay's cryptographic challenge has been verified.
+        with self.lock:
+            return self._pair_locked(name, time.monotonic())
+
     def post(self, route, data, token, transport="HTTP"):
         with self.lock:
             now = time.monotonic()
@@ -154,20 +178,7 @@ class Controller:
                 pin = data.get("pin")
                 if not isinstance(pin, str) or not pin.isascii() or not hmac.compare_digest(self.pin, pin):
                     return 403, {}
-                self.output.write(NEUTRAL)
-                self.error = ""
-                self.diagram = []
-                self.output.reset_motors()
-                self.rumble_test_until = 0
-                self.name = str(data.get("name", "Phone"))[:48]
-                self.token = secrets.token_urlsafe(32)
-                self.last_seen = now
-                self.last_sequence = -1
-                self.transport = ""
-                self.active = True
-                return 200, {"token": self.token, "output": self.output.mode,
-                             "udp_port": self.udp_port, "rumble_available": self.output.rumble_available,
-                             "rumble": self.feedback(now)}
+                return 200, self._pair_locked(str(data.get("name", "Phone"))[:48], now)
             if (not self.token or not isinstance(token, str) or not token.isascii()
                     or not hmac.compare_digest(self.token, token)):
                 return 401, {}
@@ -277,7 +288,9 @@ class Server(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-              "/desk.js": ("desk.js", "text/javascript"),
+              "/desk.js": ("desk.js", "text/javascript"), "/relay.js": ("relay.js", "text/javascript"),
+              "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+              "/apple-icon.png": ("apple-icon.png", "image/png"),
               "/style.css": ("style.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 
     def log_message(self, *_):
@@ -289,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self' wss: ws:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -329,18 +342,26 @@ class Handler(BaseHTTPRequestHandler):
                            "name": controller.name, "rtt": controller.round_trip,
                            "error": controller.error, "diagram": controller.diagram,
                            "rumble": controller.feedback(time.monotonic()),
-                           "rumble_available": controller.output.rumble_available}
+                           "rumble_available": controller.output.rumble_available,
+                           "relay_status": self.server.relay.status if self.server.relay else "Off",
+                           "relay_invite": self.server.relay.invite if self.server.relay else "",
+                           "tailscale_ip": self.server.tailscale_ip}
             self.send(200, json.dumps(payload).encode(), "application/json")
             return
         if self.path not in self.assets:
             self.send(404, b"", "text/plain")
             return
         name, content_type = self.assets[self.path]
-        self.send(200, (ROOT / "web" / name).read_bytes(), content_type + "; charset=utf-8")
+        self.send(200, (ROOT / "web" / name).read_bytes(), content_type if content_type == "image/png" else content_type + "; charset=utf-8")
 
     def do_POST(self):
         if self.path not in ("/pair", "/input", "/release", "/suspend", "/rumble-test"):
             self.send(404, b"{}", "application/json")
+            return
+        if (ipaddress.ip_address(self.client_address[0]) in ipaddress.ip_network("100.64.0.0/10") and
+                (not self.server.tailscale_ip or self.connection.getsockname()[0] != self.server.tailscale_ip)):
+            self.close_connection = True
+            self.send(403, b"{}", "application/json")
             return
         scheme = "https" if self.server.secure else "http"
         if self.headers.get("Origin") != f"{scheme}://{self.headers.get('Host')}":
@@ -371,6 +392,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send(status, json.dumps(payload).encode(), "application/json")
 
 
+def tailscale_ip():
+    command = shutil.which("tailscale")
+    if not command:
+        candidate = Path(r"C:\Program Files\Tailscale\tailscale.exe")
+        if candidate.is_file():
+            command = str(candidate)
+    if not command:
+        return ""
+    try:
+        value = subprocess.check_output([command, "ip", "-4"], timeout=2,
+                                        stderr=subprocess.DEVNULL, text=True,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).strip().splitlines()[0]
+        address = ipaddress.ip_address(value)
+        if address in ipaddress.ip_network("100.64.0.0/10"):
+            return str(address)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        pass
+    return ""
+
+
 def addresses():
     found = set()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -395,6 +436,7 @@ def main():
     parser.add_argument("--device", type=int, default=1, choices=range(1, 17), metavar="1–16")
     parser.add_argument("--vjoy-dll", type=Path)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--relay-url", default="", help="Trusted HTTPS relay origin")
     parser.add_argument("--parent-pipe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
@@ -419,12 +461,26 @@ def main():
 
             server.get_request = secure_request
         server.secure = bool(args.cert)
+        server.relay = None
+        relay_thread = None
+        server.tailscale_ip = tailscale_ip()
+        stop = threading.Event()
         try:
             server.controller = Controller(Output(args.demo, args.mode, args.device, args.vjoy_dll))
         except Exception as error:
             parser.exit(1, f"Could not open controller output: {error}\nSee README.md for driver setup.\n")
+        if args.relay_url:
+            try:
+                from relay_client import RelayClient
+                server.relay = RelayClient(server.controller, args.relay_url, stop)
+                relay_thread = threading.Thread(target=server.relay.run, daemon=True)
+                relay_thread.start()
+            except Exception as error:
+                parser.exit(1, f"Could not start relay support: {error}\nRun Setup-Windows.cmd again.\n")
         scheme = "https" if server.secure else "http"
         ips = addresses() if args.bind == "0.0.0.0" else [args.bind]
+        if args.bind == "0.0.0.0" and server.tailscale_ip and server.tailscale_ip not in ips:
+            ips.append(server.tailscale_ip)
         print("\nDriftlink | " + ("Preview mode" if args.demo else f"{args.mode.upper()} output ready"), flush=True)
         server.urls = [f"{scheme}://{ip}:{server.server_port}" for ip in ips]
         for url in server.urls:
@@ -436,7 +492,6 @@ def main():
                 import webbrowser
                 threading.Thread(target=webbrowser.open, args=(dashboard,), daemon=True).start()
         print(f"Pairing code: {server.controller.pin}\nKeep this window open. Press Ctrl+C to stop.", flush=True)
-        stop = threading.Event()
         worker = threading.Thread(target=server.controller.watchdog, args=(stop,), daemon=True)
         worker.start()
         def discovery_ready(port):
@@ -445,7 +500,7 @@ def main():
         discovery = threading.Thread(target=listen, args=(stop, server.server_port, server.secure,
             socket.gethostname(), args.bind), kwargs={"report": lambda message: print(message, flush=True),
             "receive_input": None if server.secure else server.controller.receive_datagram,
-            "ready": discovery_ready}, daemon=True)
+            "ready": discovery_ready, "overlay": bool(server.tailscale_ip)}, daemon=True)
         discovery.start()
         print("Receiver ready", flush=True)
         if args.parent_pipe:
@@ -463,6 +518,7 @@ def main():
         finally:
             stop.set()
             worker.join()
+            if relay_thread: relay_thread.join(timeout=1.5)
             with server.controller.lock:
                 server.controller.token = ""
                 try:

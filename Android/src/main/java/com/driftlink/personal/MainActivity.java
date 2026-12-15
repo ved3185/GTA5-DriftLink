@@ -3,6 +3,11 @@ package com.driftlink.personal;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.LinkProperties;
+import android.net.LinkAddress;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -60,6 +65,9 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private final Handler hapticHandler = new Handler(Looper.getMainLooper());
     private int motorAmplitude;
     private boolean motorPulsed;
+    private int motorBase;
+    private int motorHz;
+    private volatile boolean vpnMode;
     private long motorIssuedAt;
     private final Runnable motorTimeout = this::stopGameRumble;
     private SensorManager sensors;
@@ -103,6 +111,9 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 switch (path) {
                     case "/": name = "index.html"; mime = "text/html"; break;
                     case "/app.js": name = "app.js"; mime = "text/javascript"; break;
+                    case "/relay.js": name = "relay.js"; mime = "text/javascript"; break;
+                    case "/manifest.webmanifest": name = "manifest.webmanifest"; mime = "application/manifest+json"; break;
+                    case "/apple-icon.png": name = "apple-icon.png"; mime = "image/png"; break;
                     case "/style.css": name = "style.css"; mime = "text/css"; break;
                     case "/icon.svg": name = "icon.svg"; mime = "image/svg+xml"; break;
                     default: return blocked();
@@ -110,7 +121,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 try {
                     return new WebResourceResponse(mime, "utf-8", 200, "OK",
                         Collections.singletonMap("Content-Security-Policy",
-                        "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'none'; base-uri 'none'"),
+                        "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src wss:; frame-src 'none'; base-uri 'none'"),
                         getAssets().open("web/" + name));
                 } catch (Exception error) {
                     return blocked();
@@ -216,10 +227,12 @@ public final class MainActivity extends Activity implements SensorEventListener 
         if (motorAmplitude > 0 && hasVibration()) vibrator.cancel();
         motorAmplitude = 0;
         motorPulsed = false;
+        motorBase = 0;
+        motorHz = 0;
         motorIssuedAt = 0;
     }
 
-    private void mixGameRumble(int large, int small, int strength) {
+    private void mixGameRumble(int large, int small, int strength, int hz) {
         if (!foreground || !hasVibration()) {
             stopGameRumble();
             return;
@@ -227,32 +240,53 @@ public final class MainActivity extends Activity implements SensorEventListener 
         large = Math.max(0, Math.min(255, large));
         small = Math.max(0, Math.min(255, small));
         strength = Math.max(0, Math.min(100, strength));
-        int amplitude = (int) Math.round(Math.min(255,
-            Math.max(large, small * .72) + Math.min(large, small) * .15) * strength / 100.0);
-        if (amplitude == 0) {
+        hz = Math.max(6, Math.min(30, hz));
+        int base = Math.round(large * strength / 100f * .85f);
+        int light = Math.round(small * strength / 100f * .7f);
+        int peak = Math.min(255, Math.max(base, light) + Math.min(base, light) / 4);
+        if (peak == 0) {
             stopGameRumble();
             return;
         }
-
-        // Android phones usually expose one actuator. Mix the heavy and light
-        // controller motors, using shorter repeating pulses for the light motor.
-        // The timeout guarantees that an interrupted game signal cannot buzz forever.
-        boolean pulsed = small > large + 35;
-        amplitude = Math.max(1, Math.min(255, ((amplitude + 4) / 8) * 8));
+        boolean pulsed = light >= 8;
+        peak = Math.max(1, Math.min(255, ((peak + 4) / 8) * 8));
+        base = Math.min(peak, ((base + 4) / 8) * 8);
         long now = android.os.SystemClock.elapsedRealtime();
-        if (amplitude != motorAmplitude || pulsed != motorPulsed || now - motorIssuedAt >= 180) {
+        if (peak != motorAmplitude || base != motorBase || hz != motorHz ||
+                pulsed != motorPulsed || now - motorIssuedAt >= 150) {
             try {
-                if (vibrator.hasAmplitudeControl()) {
-                    long[] times = pulsed ? new long[] {45, 15, 45, 15, 45, 15, 45, 15} : new long[] {240};
-                    int[] amplitudes = pulsed ? new int[] {amplitude, 0, amplitude, 0, amplitude, 0, amplitude, 0}
-                                             : new int[] {amplitude};
-                    vibrator.vibrate(VibrationEffect.createWaveform(times, amplitudes, -1));
+                // The light-motor envelope has a configurable pulse rate. Hardware
+                // actuator/carrier frequency depends on the phone and is not forced.
+                if (vibrator.hasAmplitudeControl() && !pulsed) {
+                    vibrator.vibrate(VibrationEffect.createOneShot(270, peak));
                 } else {
-                    int on = Math.max(5, Math.round(60 * amplitude / 255f));
-                    long off = 61 - on;
-                    vibrator.vibrate(VibrationEffect.createWaveform(new long[] {0, on, off, on, off, on, off, on}, -1));
+                    int period = Math.round(1000f / (pulsed ? hz : 18));
+                    int cycles = (270 + period - 1) / period;
+                    if (vibrator.hasAmplitudeControl()) {
+                        int on = Math.max(1, Math.round(period * .42f));
+                        long[] times = new long[cycles * 2];
+                        int[] levels = new int[cycles * 2];
+                        for (int i = 0; i < times.length; i += 2) {
+                            times[i] = on;
+                            times[i + 1] = period - on;
+                            levels[i] = peak;
+                            levels[i + 1] = base;
+                        }
+                        vibrator.vibrate(VibrationEffect.createWaveform(times, levels, -1));
+                    } else {
+                        // Phones without amplitude control approximate intensity with duty cycle.
+                        int on = Math.max(4, Math.min(period - 1, Math.round(period * peak / 255f)));
+                        long[] times = new long[1 + cycles * 2];
+                        for (int i = 1; i < times.length; i += 2) {
+                            times[i] = on;
+                            times[i + 1] = period - on;
+                        }
+                        vibrator.vibrate(VibrationEffect.createWaveform(times, -1));
+                    }
                 }
-                motorAmplitude = amplitude;
+                motorAmplitude = peak;
+                motorBase = base;
+                motorHz = hz;
                 motorPulsed = pulsed;
                 motorIssuedAt = now;
             } catch (RuntimeException unavailable) {
@@ -377,21 +411,33 @@ public final class MainActivity extends Activity implements SensorEventListener 
             });
         }
 
-        @JavascriptInterface public void gameRumble(int large, int small, int strength) {
-            runOnUiThread(() -> mixGameRumble(large, small, strength));
+        @JavascriptInterface public void gameRumble(int large, int small, int strength, int hz) {
+            runOnUiThread(() -> mixGameRumble(large, small, strength, hz));
         }
 
         @JavascriptInterface public boolean vibrationAvailable() { return hasVibration(); }
 
-        @JavascriptInterface public void testVibration(int strength) {
+        @JavascriptInterface public void testVibration(int strength, int hz) {
             runOnUiThread(() -> {
                 if (!foreground || !hasVibration() || motorAmplitude != 0 || strength <= 0) return;
                 int amplitude = Math.max(1, Math.min(255, strength * 255 / 100));
+                int period = Math.round(1000f / Math.max(6, Math.min(30, hz)));
+                int on = Math.max(1, period / 2);
+                int cycles = Math.max(2, 330 / period);
                 if (vibrator.hasAmplitudeControl()) {
-                    vibrator.vibrate(VibrationEffect.createWaveform(new long[] {95, 45, 150},
-                        new int[] {amplitude / 2, 0, amplitude}, -1));
+                    long[] times = new long[cycles * 2];
+                    int[] levels = new int[cycles * 2];
+                    for (int i = 0; i < times.length; i += 2) {
+                        times[i] = on; times[i + 1] = period - on;
+                        levels[i] = amplitude; levels[i + 1] = 0;
+                    }
+                    vibrator.vibrate(VibrationEffect.createWaveform(times, levels, -1));
                 } else {
-                    vibrator.vibrate(VibrationEffect.createWaveform(new long[] {0, 65, 40, 95}, -1));
+                    long[] times = new long[cycles * 2 + 1];
+                    for (int i = 1; i < times.length; i += 2) {
+                        times[i] = on; times[i + 1] = period - on;
+                    }
+                    vibrator.vibrate(VibrationEffect.createWaveform(times, -1));
                 }
             });
         }
@@ -419,6 +465,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
             scans.execute(() -> reply("window.driftlinkDiscovery(" + id + "," + search() + ")"));
         }
 
+        @JavascriptInterface public void setVpnMode(boolean enabled) {
+            vpnMode = enabled;
+        }
+
         @JavascriptInterface public boolean openInput(String endpoint, int port, int generation) {
             closeInput();
             try {
@@ -427,7 +477,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                     !address.getHost().matches("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+") ||
                     port < 1 || port > 65535) return false;
                 InetAddress peer = InetAddress.getByName(address.getHost());
-                if (!isLocalPeer(peer)) return false;
+                if (!isAllowedPeer(peer)) return false;
                 inputChannel = new InputChannel(peer, port, generation);
                 return true;
             } catch (Exception ignored) {
@@ -463,7 +513,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
                         base.getPort() < 1 || base.getPort() > 65535 ||
                         base.getUserInfo() != null || !base.getFile().isEmpty()) throw new IllegalArgumentException();
                     InetAddress peer = InetAddress.getByName(base.getHost());
-                    if (!(peer instanceof Inet4Address) || !isLocalPeer(peer)) throw new IllegalArgumentException();
+                    if (!(peer instanceof Inet4Address) || !isAllowedPeer(peer)) throw new IllegalArgumentException();
                     URL url = new URL(base, route);
                     connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
                     connection.setInstanceFollowRedirects(false);
@@ -534,6 +584,29 @@ public final class MainActivity extends Activity implements SensorEventListener 
             result.write(buffer, 0, n);
         }
         return result.toString("UTF-8");
+    }
+
+    private static boolean isCgnat(InetAddress address) {
+        byte[] ip = address.getAddress();
+        return ip.length == 4 && (ip[0] & 255) == 100 && ((ip[1] & 255) >= 64 && (ip[1] & 255) <= 127);
+    }
+
+    private boolean isAllowedPeer(InetAddress peer) {
+        if (!vpnMode) return isLocalPeer(peer);
+        if (!isCgnat(peer)) return false;
+        try {
+            ConnectivityManager manager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            Network active = manager.getActiveNetwork();
+            if (active == null) return false;
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(active);
+            LinkProperties properties = manager.getLinkProperties(active);
+            if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                    properties == null) return false;
+            for (LinkAddress address : properties.getLinkAddresses()) {
+                if (isCgnat(address.getAddress())) return true;
+            }
+        } catch (RuntimeException unavailable) {}
+        return false;
     }
 
     static boolean isLocalPeer(InetAddress address) {

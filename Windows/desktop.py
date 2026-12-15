@@ -39,9 +39,11 @@ class Desktop:
         self.pin = tk.StringVar(value="—")
         self.addresses = tk.StringVar(value="—")
         self.device = tk.StringVar(value="1")
+        self.relay_url = tk.StringVar(value="")
+        self.connection_window = None
         self.rumble_hint = tk.StringVar(value="Connect a phone to test vibration")
         self.dll = None
-        root.title("Driftlink Personal 2.3")
+        root.title("Driftlink Personal 3.0")
         root.geometry("1070x680")
         root.minsize(900, 640)
         root.configure(bg=DARK)
@@ -69,7 +71,7 @@ class Desktop:
         ttk.Label(heading, text="DRIFT", font=("Segoe UI", 25, "bold"), padding=(0, 5)).pack(side="left")
         ttk.Label(heading, text="LINK", font=("Segoe UI", 25, "bold"), foreground=ACCENT,
                   padding=(0, 5)).pack(side="left")
-        ttk.Label(heading, text="2.3", foreground=MUTED).pack(side="left", padx=(9, 0))
+        ttk.Label(heading, text="3.0", foreground=MUTED).pack(side="left", padx=(9, 0))
         ttk.Label(heading, textvariable=self.status, style="Status.TLabel",
                   wraplength=480).pack(side="right")
         tk.Frame(body, bg="#347eff", height=2).pack(fill="x", pady=(0, 13))
@@ -120,7 +122,8 @@ class Desktop:
         self.mirror.bind("<Configure>", lambda _: self.draw())
         tools = ttk.Frame(body)
         tools.pack(fill="x", side="bottom", before=content, pady=(10, 0))
-        ttk.Button(tools, text="Allow on private LAN", command=self.firewall).pack(side="left")
+        ttk.Button(tools, text="Connection options", command=self.connection_options).pack(side="left")
+        ttk.Button(tools, text="Allow LAN / VPN", command=self.firewall).pack(side="left", padx=(5, 0))
         ttk.Button(tools, text="Windows controller test", command=self.control_panel).pack(side="left", padx=5)
         ttk.Button(tools, text="Save diagnostics", command=self.save_report).pack(side="right")
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -147,6 +150,14 @@ class Desktop:
             self.stop()
             return
         command = [sys.executable, "-u", str(ROOT / "companion.py"), "--no-browser", "--parent-pipe"]
+        if self.relay_url.get().strip():
+            try:
+                from relay_client import normalize_url
+                relay_url = normalize_url(self.relay_url.get())
+                command.extend(["--relay-url", relay_url])
+            except ValueError as error:
+                self.status.set(str(error))
+                return
         if self.mode.get() == "Preview":
             command.append("--demo")
         if self.mode.get() == "vJoy wheel":
@@ -164,6 +175,85 @@ class Desktop:
         self.status.set("Starting receiver…")
         self.toggle.configure(text="Stop receiver")
         threading.Thread(target=self.read_service, args=(self.child,), daemon=True).start()
+
+    def connection_options(self):
+        if self.connection_window is not None and self.connection_window.winfo_exists():
+            self.connection_window.lift()
+            return
+        window = tk.Toplevel(self.root)
+        self.connection_window = window
+        window.title("Driftlink • connections")
+        window.configure(bg=DARK)
+        window.geometry("550x405")
+        window.transient(self.root)
+        pane = ttk.Frame(window, padding=16)
+        pane.pack(fill="both", expand=True)
+        ttk.Label(pane, text="Internet relay", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(pane, text="Enter your trusted HTTPS relay URL before starting the receiver.",
+                  wraplength=490).pack(anchor="w", pady=(3, 5))
+        entry = ttk.Entry(pane, textvariable=self.relay_url)
+        entry.pack(fill="x", pady=(0, 8))
+        if self.child:
+            entry.state(["disabled"])
+        description = tk.StringVar()
+        ttk.Label(pane, textvariable=description, foreground=ACCENT, wraplength=490).pack(anchor="w")
+        invite = ttk.Button(pane, text="Copy private invitation", command=self.copy_relay_invite)
+        invite.pack(anchor="w", pady=(3, 7))
+        def open_qr():
+            link = self.data.get("relay_invite")
+            if not link:
+                return
+            try:
+                import qrcode
+                matrix = qrcode.QRCode(border=4)
+                matrix.add_data(link)
+                matrix.make(fit=True)
+                cells = matrix.get_matrix()
+                qr = tk.Toplevel(window)
+                qr.title("Private phone pairing")
+                pixels = tk.PhotoImage(width=len(cells), height=len(cells))
+                pixels.put(" ".join("{" + " ".join("black" if bit else "white" for bit in row) + "}" for row in cells))
+                photo = pixels.zoom(5, 5)
+                label = ttk.Label(qr, image=photo)
+                label.image = photo
+                label.pack(padx=12, pady=12)
+                ttk.Label(qr, text="Scan with your own phone. Keep this invitation private.").pack(padx=12, pady=(0, 12))
+            except Exception as error:
+                messagebox.showerror("QR unavailable", str(error), parent=window)
+        qr_button = ttk.Button(pane, text="Show pairing QR", command=open_qr)
+        qr_button.pack(anchor="w", pady=(0, 12))
+        ttk.Separator(pane).pack(fill="x")
+        ttk.Label(pane, text="Private network / Tailscale", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(10, 4))
+        vpn = tk.StringVar()
+        ttk.Label(pane, textvariable=vpn, wraplength=490).pack(anchor="w")
+        ttk.Button(pane, text="Copy detected VPN address", command=self.copy_vpn_address).pack(anchor="w")
+        ttk.Button(pane, text="Allow on LAN / Tailscale", command=self.firewall).pack(anchor="w", pady=(4, 0))
+
+        def refresh():
+            if not window.winfo_exists():
+                return
+            description.set("Relay: " + self.data.get("relay_status", "Off") +
+                            (" • invitation ready" if self.data.get("relay_invite") else ""))
+            enabled = bool(self.data.get("relay_invite"))
+            invite.state(["!disabled"] if enabled else ["disabled"])
+            qr_button.state(["!disabled"] if enabled else ["disabled"])
+            ip = self.data.get("tailscale_ip", "")
+            vpn.set("Tailscale address: " + ip if ip else "Start Tailscale on both devices, then start the receiver.")
+            entry.state(["disabled"] if self.child else ["!disabled"])
+            window.after(300, refresh)
+        refresh()
+
+    def copy_relay_invite(self):
+        invite = self.data.get("relay_invite", "")
+        if invite:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(invite)
+
+    def copy_vpn_address(self):
+        ip = self.data.get("tailscale_ip", "")
+        if ip:
+            self.root.clipboard_clear()
+            self.root.clipboard_append("http://" + ip + ":8765")
 
     def test_rumble(self):
         process = self.child
@@ -213,7 +303,8 @@ class Desktop:
                 self.data = value
                 state = (f"{value['name']} · {value.get('transport') or 'Online'} · {value['rtt']:.0f} ms" if value["paired"]
                          else "Signal paused · waiting for reconnect" if value.get("session_retained")
-                         else "Waiting for Android")
+                         else "Relay " + value.get("relay_status", "").lower() if value.get("relay_invite")
+                         else "Waiting for controller")
                 self.status.set(value["error"] or f"{value['output'].title()}  ·  {state}")
                 self.pin.set(value["pin"])
                 self.addresses.set("\n".join(value["urls"]) or "No LAN address found")
@@ -366,7 +457,7 @@ class Desktop:
         if file:
             report = [line for line in self.logs if not line.startswith("Pairing code:")]
             try:
-                Path(file).write_text("\n".join(["Driftlink Personal 2.3", self.status.get(), *report]), encoding="utf-8")
+                Path(file).write_text("\n".join(["Driftlink Personal 3.0", self.status.get(), *report]), encoding="utf-8")
             except OSError as error:
                 messagebox.showerror("Driftlink", str(error))
 
