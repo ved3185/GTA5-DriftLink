@@ -44,3 +44,27 @@ dialog select{float:right;padding:2px 5px}
 #connections img{display:block;width:140px;height:140px;margin-bottom:6px;border-radius:8px;background:white}
 #axes p{display:grid;grid-template-columns:100px 1fr 50px;gap:6px;align-items:center}
 #code{font-size:23px;letter-spacing:.08em;color:var(--accent)}
+[hidden]{display:none!important}
+#pcList{display:flex;flex-wrap:wrap;gap:7px;margin:7px 0}
+#profileName{flex:1;min-width:130px;letter-spacing:normal}
+#arrangeTools{margin:0 0 8px;color:var(--accent);font-size:12px}
+#arrangeTools button{padding:3px 7px;margin-left:5px}
+#controls[data-layout=gamepad] .pedal{min-height:34px;font-weight:inherit}
+#controls[data-layout=wheel] .wheel{background:transparent;border:0}
+.wheel-face{display:grid;place-items:center;width:100%;aspect-ratio:1;border:8px solid #708794;border-radius:50%;background:radial-gradient(#273843,#141d25);font-size:11px;text-align:center;pointer-events:none}
+.wheel-strip{pointer-events:none;font-size:11px}
+.angle{font:700 19px ui-monospace,monospace;color:var(--accent)}
+@media (orientation:landscape) and (max-height:435px){
+  #controls .column{gap:4px}main{padding-block:7px}
+  #controls .stick,#controls .pad{width:clamp(68px,14vw,104px)}
+  #controls .pedal{min-height:45px}#controls .wheel.stick{width:clamp(78px,16vw,115px);min-height:60px}
+  header{gap:6px}
+}
+@media (orientation:landscape) and (max-height:510px){
+  #controls{min-height:calc(100dvh - 82px)}
+  #arrangeTools:not([hidden]) + #controls{min-height:calc(100dvh - 115px)}
+  #controls .side{grid-template-rows:auto 1fr auto;align-items:center}
+  #controls .column{justify-content:space-between}
+  #controls .side .stick,#controls .side .pad{width:clamp(86px,18vw,132px)}
+  #controls[data-layout="drive"] .pedal,#controls[data-layout="wheel"] .pedal{min-height:clamp(42px,18dvh,74px)}
+}

@@ -1,0 +1,347 @@
+package com.driftlink.personal;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.os.Bundle;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.Proxy;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends Activity implements SensorEventListener {
+    private static final String ORIGIN = "https://driftlink.local";
+    private static final byte[] DISCOVERY = "DRIFTLINK/2 DISCOVER".getBytes(StandardCharsets.US_ASCII);
+    private static final int DISCOVERY_PORT = 8766;
+    private final ExecutorService requests = Executors.newSingleThreadExecutor();
+    private final ExecutorService scans = Executors.newSingleThreadExecutor();
+    private WebView web;
+    private SensorManager sensors;
+    private Sensor steeringSensor;
+    private boolean motionRequested;
+    private boolean foreground;
+    private long lastSensorMs;
+    private final float[] rotation = new float[9];
+    private final float[] gravity = new float[3];
+    private boolean gravityReady;
+    private String exportJson;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
+        steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
+        if (steeringSensor == null) steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
+        if (steeringSensor == null) steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        web = new WebView(this);
+        web.setBackgroundColor(Color.rgb(16, 21, 29));
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setDomStorageEnabled(true);
+        web.getSettings().setAllowFileAccess(false);
+        web.getSettings().setAllowContentAccess(false);
+        web.getSettings().setSupportMultipleWindows(false);
+        web.addJavascriptInterface(new Bridge(), "DriftlinkAndroid");
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return true;
+            }
+
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                if (!"GET".equals(request.getMethod()) || !url.startsWith(ORIGIN + "/")) return blocked();
+                String path = url.substring(ORIGIN.length());
+                String name;
+                String mime;
+                switch (path) {
+                    case "/": name = "index.html"; mime = "text/html"; break;
+                    case "/app.js": name = "app.js"; mime = "text/javascript"; break;
+                    case "/style.css": name = "style.css"; mime = "text/css"; break;
+                    case "/icon.svg": name = "icon.svg"; mime = "image/svg+xml"; break;
+                    default: return blocked();
+                }
+                try {
+                    return new WebResourceResponse(mime, "utf-8", 200, "OK",
+                        Collections.singletonMap("Content-Security-Policy",
+                        "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'none'; base-uri 'none'"),
+                        getAssets().open("web/" + name));
+                } catch (Exception error) {
+                    return blocked();
+                }
+            }
+        });
+        setContentView(web);
+        web.loadUrl(ORIGIN + "/");
+    }
+
+    private static WebResourceResponse blocked() {
+        return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null,
+                                      new ByteArrayInputStream(new byte[0]));
+    }
+
+    private void reply(String script) {
+        runOnUiThread(() -> {
+            if (web != null) web.evaluateJavascript(script, null);
+        });
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        updateSensor();
+    }
+
+    @Override protected void onPause() {
+        foreground = false;
+        updateSensor();
+        reply("window.driftlinkPause?.()");
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        sensors.unregisterListener(this);
+        requests.shutdown();
+        scans.shutdownNow();
+        web.removeJavascriptInterface("DriftlinkAndroid");
+        web.destroy();
+        web = null;
+        super.onDestroy();
+    }
+
+    private void updateSensor() {
+        sensors.unregisterListener(this);
+        gravityReady = false;
+        if (foreground && motionRequested && steeringSensor != null)
+            sensors.registerListener(this, steeringSensor, SensorManager.SENSOR_DELAY_GAME);
+    }
+
+    @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+
+    @Override public void onSensorChanged(SensorEvent event) {
+        long now = event.timestamp / 1000000;
+        if (now - lastSensorMs < 15) return;
+        lastSensorMs = now;
+        float x;
+        float y;
+        float z;
+        if (event.sensor.getType() == Sensor.TYPE_GAME_ROTATION_VECTOR) {
+            SensorManager.getRotationMatrixFromVector(rotation, event.values);
+            x = rotation[6]; y = rotation[7]; z = rotation[8];
+        } else {
+            for (int i = 0; i < 3; i++) {
+                gravity[i] = event.sensor.getType() == Sensor.TYPE_ACCELEROMETER && gravityReady
+                    ? .84f * gravity[i] + .16f * event.values[i] : event.values[i];
+            }
+            gravityReady = true;
+            x = gravity[0]; y = gravity[1]; z = gravity[2];
+        }
+        double norm = Math.sqrt(x*x + y*y + z*z);
+        if (norm < .001 || Math.hypot(x, y) / norm < .24) return;
+        reply("window.driftlinkAngle?.(" + Math.toDegrees(Math.atan2(-x, y)) + ")");
+    }
+
+    public final class Bridge {
+        @JavascriptInterface public boolean motionAvailable() { return steeringSensor != null; }
+
+        @JavascriptInterface public void motion(boolean start) {
+            runOnUiThread(() -> { motionRequested = start; updateSensor(); });
+        }
+
+        @JavascriptInterface public void buzz(int duration) {
+            Vibrator vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (vibrator != null && vibrator.hasVibrator())
+                vibrator.vibrate(VibrationEffect.createOneShot(Math.max(1, Math.min(120, duration)),
+                                                               VibrationEffect.DEFAULT_AMPLITUDE));
+        }
+
+        @JavascriptInterface public void immersive() {
+            runOnUiThread(() -> {
+                View decor = getWindow().getDecorView();
+                int current = decor.getSystemUiVisibility();
+                decor.setSystemUiVisibility(current == 0
+                    ? View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN |
+                      View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0);
+            });
+        }
+
+        @JavascriptInterface public void screenPin() {
+            runOnUiThread(() -> {
+                try {
+                    startLockTask();
+                } catch (RuntimeException denied) {
+                    Toast.makeText(MainActivity.this, "Screen pinning is unavailable on this phone.",
+                                   Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface public void discover(int id) {
+            scans.execute(() -> reply("window.driftlinkDiscovery(" + id + "," + search() + ")"));
+        }
+
+        @JavascriptInterface public void request(int id, String endpoint, String route, String body, String session) {
+            if (!(route.equals("/pair") || route.equals("/input") || route.equals("/release")) ||
+                body.length() > 2048 || session.length() > 64) return;
+            requests.execute(() -> {
+                int status = 0;
+                String data = "{}";
+                boolean success = false;
+                HttpURLConnection connection = null;
+                try {
+                    URL base = new URL(endpoint);
+                    if (!(base.getProtocol().equals("http") || base.getProtocol().equals("https")) ||
+                        !base.getHost().matches("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+") ||
+                        base.getPort() < 1 || base.getPort() > 65535 ||
+                        base.getUserInfo() != null || !base.getFile().isEmpty()) throw new IllegalArgumentException();
+                    InetAddress peer = InetAddress.getByName(base.getHost());
+                    if (!(peer instanceof Inet4Address) || !isLocalPeer(peer)) throw new IllegalArgumentException();
+                    URL url = new URL(base, route);
+                    connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setConnectTimeout(900);
+                    connection.setReadTimeout(600);
+                    connection.setRequestMethod("POST");
+                    connection.setRequestProperty("Origin", endpoint);
+                    connection.setRequestProperty("Content-Type", "application/json");
+                    connection.setRequestProperty("X-Session", session);
+                    connection.setDoOutput(true);
+                    byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                    connection.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream output = connection.getOutputStream()) { output.write(bytes); }
+                    status = connection.getResponseCode();
+                    InputStream stream = status < 400 ? connection.getInputStream() : connection.getErrorStream();
+                    if (stream != null) try (InputStream input = stream) { data = readText(input, 4096); }
+                    success = true;
+                } catch (Exception ignored) {
+                    status = 0;
+                } finally {
+                    if (connection != null && !success) connection.disconnect();
+                }
+                reply("window.driftlinkResponse(" + id + "," + status + "," + JSONObject.quote(data) + ")");
+            });
+        }
+
+        @JavascriptInterface public void saveProfile(String filename, String content) {
+            if (content.length() > 16384) return;
+            runOnUiThread(() -> {
+                exportJson = content;
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json")
+                    .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, filename);
+                startActivityForResult(intent, 1);
+            });
+        }
+
+        @JavascriptInterface public void openProfile() {
+            runOnUiThread(() -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 2));
+        }
+    }
+
+    @Override protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        try {
+            if (code == 1 && exportJson != null) {
+                try (OutputStream output = getContentResolver().openOutputStream(data.getData())) {
+                    output.write(exportJson.getBytes(StandardCharsets.UTF_8));
+                }
+                exportJson = null;
+            } else if (code == 2) {
+                try (InputStream input = getContentResolver().openInputStream(data.getData())) {
+                    reply("window.driftlinkProfile?.(" + JSONObject.quote(readText(input, 16384)) + ")");
+                }
+            }
+        } catch (Exception error) {
+            reply("window.driftlinkProfileError?.()");
+        }
+    }
+
+    private static String readText(InputStream input, int limit) throws java.io.IOException {
+        ByteArrayOutputStream result = new ByteArrayOutputStream();
+        byte[] buffer = new byte[1024];
+        int n;
+        while ((n = input.read(buffer)) != -1) {
+            if (result.size() + n > limit) throw new java.io.IOException("Response too large");
+            result.write(buffer, 0, n);
+        }
+        return result.toString("UTF-8");
+    }
+
+    static boolean isLocalPeer(InetAddress address) {
+        byte[] ip = address.getAddress();
+        return ip.length == 4 && (ip[0] == 10 || (ip[0] & 255) == 172 && (ip[1] & 240) == 16 ||
+            (ip[0] & 255) == 192 && (ip[1] & 255) == 168 || address.isLinkLocalAddress());
+    }
+
+    private static JSONArray search() {
+        JSONArray found = new JSONArray();
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setBroadcast(true);
+            socket.setSoTimeout(250);
+            Set<InetAddress> targets = new HashSet<>();
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            for (NetworkInterface network : Collections.list(NetworkInterface.getNetworkInterfaces()))
+                if (network.isUp() && !network.isLoopback())
+                    for (InterfaceAddress address : network.getInterfaceAddresses())
+                        if (address.getBroadcast() != null) targets.add(address.getBroadcast());
+            Set<String> seen = new HashSet<>();
+            long deadline = android.os.SystemClock.elapsedRealtime() + 1650;
+            for (int round = 0; round < 3; round++) {
+                for (InetAddress target : targets) {
+                    try { socket.send(new DatagramPacket(DISCOVERY, DISCOVERY.length, target, DISCOVERY_PORT)); }
+                    catch (java.io.IOException ignored) {}
+                }
+                for (long until = android.os.SystemClock.elapsedRealtime() + 470;
+                     android.os.SystemClock.elapsedRealtime() < Math.min(deadline, until);) {
+                    DatagramPacket packet = new DatagramPacket(new byte[512], 512);
+                    try {
+                        socket.receive(packet);
+                        if (!isLocalPeer(packet.getAddress()) || packet.getPort() != DISCOVERY_PORT) continue;
+                        JSONObject item = new JSONObject(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8));
+                        int port = item.optInt("port");
+                        if (item.optInt("driftlink") != 2 || port < 1 || port > 65535) continue;
+                        String address = (item.optBoolean("tls") ? "https://" : "http://") + packet.getAddress().getHostAddress() + ":" + port;
+                        if (seen.add(address)) found.put(new JSONObject().put("address", address)
+                            .put("name", item.optString("name", "Driftlink PC")));
+                    } catch (SocketTimeoutException ignored) {
+                        break;
+                    } catch (org.json.JSONException ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+        return found;
+    }
+}

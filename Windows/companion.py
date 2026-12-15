@@ -9,6 +9,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from discovery import listen
+from wheel import Wheel
 
 ROOT = Path(__file__).resolve().parent
 BUTTONS = {
@@ -37,14 +39,22 @@ NEUTRAL = (0, 0, 0, 0, 0, 0, 0)
 
 
 class Output:
-    def __init__(self, demo):
+    def __init__(self, demo, mode="xbox", device=1, library=None):
+        self.mode = "preview" if demo else mode
         self.pad = None
+        self.wheel = None
+        self.pedals = (0, 0)
         self.last = NEUTRAL
-        if not demo:
+        if not demo and mode == "wheel":
+            self.wheel = Wheel(device, library)
+            self.write(NEUTRAL)
+        elif not demo:
             import vgamepad
             self.pad = vgamepad.VX360Gamepad()
 
-    def write(self, frame):
+    def write(self, frame, pedals=(0, 0)):
+        if self.wheel:
+            self.wheel.write(frame, pedals, BUTTONS.values())
         if self.pad:
             lx, ly, rx, ry, lt, rt, buttons = frame
             report = self.pad.report
@@ -56,6 +66,12 @@ class Output:
             report.bRightTrigger = round(rt * 255)
             self.pad.update()
         self.last = frame
+        self.pedals = pedals
+
+    def close(self):
+        if self.wheel:
+            self.wheel.close()
+        self.pad = None
 
 
 class Controller:
@@ -65,6 +81,11 @@ class Controller:
         self.token = ""
         self.last_seen = 0
         self.next_pair = 0
+        self.layout = "gamepad"
+        self.name = ""
+        self.round_trip = 0
+        self.error = ""
+        self.diagram = []
         self.lock = threading.Lock()
 
     def post(self, route, data, token):
@@ -78,9 +99,12 @@ class Controller:
                 if not isinstance(pin, str) or not pin.isascii() or not hmac.compare_digest(self.pin, pin):
                     return 403, {}
                 self.output.write(NEUTRAL)
+                self.error = ""
+                self.diagram = []
+                self.name = str(data.get("name", "Phone"))[:48]
                 self.token = secrets.token_urlsafe(32)
                 self.last_seen = now
-                return 200, {"token": self.token}
+                return 200, {"token": self.token, "output": self.output.mode}
             if not self.token or not token.isascii() or not hmac.compare_digest(self.token, token):
                 return 401, {}
             if route == "/release":
@@ -88,7 +112,24 @@ class Controller:
                 self.token = ""
                 return 200, {}
             frame = parse_frame(data)
-            self.output.write(frame)
+            if self.output.mode == "wheel":
+                frame = frame[:4] + (axis(data.get("brake", frame[4]), 0),
+                    axis(data.get("throttle", frame[5]), 0), frame[6])
+            pedals = tuple(axis(data.get(key, 0), 0) for key in ("clutch", "handbrake"))
+            layout = data.get("layout", "gamepad")
+            diagram = data.get("diagram", [])
+            if (type(diagram) is list and len(diagram) <= 24 and
+                    all(type(item) is list and len(item) == 6 and
+                        all(isinstance(label, str) and len(label) <= 22 for label in item[:2]) and
+                        all(type(coord) is int and 0 <= coord <= 1000 for coord in item[2:])
+                        for item in diagram)):
+                self.diagram = diagram
+            latency = data.get("rtt", 0)
+            if layout in ("gamepad", "drive", "wheel"):
+                self.layout = layout
+            if type(latency) in (int, float) and 0 <= latency <= 2000:
+                self.round_trip = latency
+            self.output.write(frame, pedals)
             self.last_seen = now
             return 200, {}
 
@@ -96,7 +137,10 @@ class Controller:
         while not stop.wait(0.05):
             with self.lock:
                 if self.token and time.monotonic() - self.last_seen > 0.40:
-                    self.output.write(NEUTRAL)
+                    try:
+                        self.output.write(NEUTRAL)
+                    except OSError as error:
+                        self.error = str(error)
                     self.token = ""
 
 
@@ -156,7 +200,10 @@ class Handler(BaseHTTPRequestHandler):
                 controller = self.server.controller
                 payload = {"frame": controller.output.last, "paired": bool(controller.token),
                            "pin": controller.pin, "urls": self.server.urls,
-                           "demo": controller.output.pad is None}
+                           "demo": controller.output.mode == "preview", "output": controller.output.mode,
+                           "pedals": controller.output.pedals, "layout": controller.layout,
+                           "name": controller.name, "rtt": controller.round_trip,
+                           "error": controller.error, "diagram": controller.diagram}
             self.send(200, json.dumps(payload).encode(), "application/json")
             return
         if self.path not in self.assets:
@@ -185,6 +232,9 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = self.server.controller.post(self.path, data, self.headers.get("X-Session", ""))
         except (ValueError, TypeError, KeyError, OverflowError):
             status, payload = 400, {}
+        except OSError as error:
+            self.server.controller.error = str(error)
+            status, payload = 503, {}
         self.send(status, json.dumps(payload).encode(), "application/json")
 
 
@@ -208,6 +258,11 @@ def main():
     parser.add_argument("--port", default=8765, type=int)
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--demo", action="store_true", help="Run without the Windows controller driver")
+    parser.add_argument("--mode", choices=("xbox", "wheel"), default="xbox")
+    parser.add_argument("--device", type=int, default=1, choices=range(1, 17), metavar="1–16")
+    parser.add_argument("--vjoy-dll", type=Path)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--parent-pipe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
     args = parser.parse_args()
@@ -232,25 +287,37 @@ def main():
             server.get_request = secure_request
         server.secure = bool(args.cert)
         try:
-            server.controller = Controller(Output(args.demo))
+            server.controller = Controller(Output(args.demo, args.mode, args.device, args.vjoy_dll))
         except Exception as error:
-            parser.exit(1, f"Could not open the virtual Xbox controller: {error}\nSee README.md for driver setup.\n")
+            parser.exit(1, f"Could not open controller output: {error}\nSee README.md for driver setup.\n")
         scheme = "https" if server.secure else "http"
         ips = addresses() if args.bind == "0.0.0.0" else [args.bind]
-        print("\nDriftlink | " + ("Preview mode" if args.demo else "Virtual Xbox controller ready"), flush=True)
+        print("\nDriftlink | " + ("Preview mode" if args.demo else f"{args.mode.upper()} output ready"), flush=True)
         server.urls = [f"{scheme}://{ip}:{server.server_port}" for ip in ips]
         for url in server.urls:
             print(f"Open on your phone: {url}", flush=True)
         if args.bind in {"0.0.0.0", "127.0.0.1"}:
             dashboard = f"{scheme}://127.0.0.1:{server.server_port}/desktop"
             print(f"PC dashboard: {dashboard}", flush=True)
-            if not args.demo:
+            if not args.demo and not args.no_browser:
                 import webbrowser
                 threading.Thread(target=webbrowser.open, args=(dashboard,), daemon=True).start()
         print(f"Pairing code: {server.controller.pin}\nKeep this window open. Press Ctrl+C to stop.", flush=True)
         stop = threading.Event()
         worker = threading.Thread(target=server.controller.watchdog, args=(stop,), daemon=True)
         worker.start()
+        discovery = threading.Thread(target=listen, args=(stop, server.server_port, server.secure,
+            socket.gethostname(), args.bind), kwargs={"report": lambda message: print(message, flush=True)}, daemon=True)
+        discovery.start()
+        print("Receiver ready", flush=True)
+        if args.parent_pipe:
+            import sys
+
+            def watch_parent():
+                sys.stdin.buffer.read()
+                server.shutdown()
+
+            threading.Thread(target=watch_parent, daemon=True).start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -260,7 +327,10 @@ def main():
             worker.join()
             with server.controller.lock:
                 server.controller.token = ""
-                server.controller.output.write(NEUTRAL)
+                try:
+                    server.controller.output.write(NEUTRAL)
+                finally:
+                    server.controller.output.close()
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ async function refresh() {
       showLinks(data.urls);
       previous = links;
     }
-    statusNode.textContent = `${data.demo ? "Preview" : "Xbox output"} · ${data.paired ? "Phone connected" : "Waiting for phone"}`;
+    statusNode.textContent = `${data.demo ? "Preview" : (data.output === "wheel" ? "vJoy output" : "Xbox output")} · ${data.paired ? "Phone connected" : "Waiting for phone"}`;
     statusNode.classList.toggle("connected", data.paired);
     code.textContent = data.pin;
     indicators.forEach(({meter, value}, index) => {

@@ -1,18 +1,31 @@
 "use strict";
 
 const byId = id => document.getElementById(id);
+const android = window.DriftlinkAndroid;
 const controls = byId("controls");
+const pinScreen = byId("screenPin");
+const connect = byId("connect");
+let endpoint = "";
+let outputMode = "";
+let rtt = 0;
+let requestId = 0;
+const androidRequests = new Map();
+let diagram = [];
+let arranging = false;
+let positions = {};
+try { positions = JSON.parse(localStorage.getItem("driftlink-layouts-v2")) || {}; } catch {}
 const statusText = byId("status");
 const setup = byId("setup");
 const tuning = byId("tuning");
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const defaults = {range: 180, speed: 4, curve: 1, dead: 4, invert: false, haptics: true,
-  handbrake: "rb", clutch: "lb", shiftDown: "x", shiftUp: "b"};
+  throttle: "rt", brake: "lt", camera: "view", handbrake: "rb", clutch: "lb", shiftDown: "x", shiftUp: "b"};
 const labels = {up: "Up", down: "Down", left: "Left", right: "Right", menu: "Menu", view: "View",
   ls: "L3", rs: "R3", lb: "LB", rb: "RB", a: "A", b: "B", x: "X", y: "Y"};
 const mappings = {...labels, lt: "LT", rt: "RT"};
-const profiles = {street: {...defaults}, sim: {...defaults, range: 900, curve: 1.6, speed: 1.5},
-  custom: {...defaults}};
+const profiles = Object.assign(Object.create(null), {street: {...defaults}, sim: {...defaults, range: 900, curve: 1.6, speed: 1.5},
+  custom: {...defaults}});
+const builtIn = new Set(Object.keys(profiles));
 const limits = {range: [30, 900], speed: [1.5, 12], curve: [0.7, 1.6], dead: [0, 20]};
 let selectedProfile = "street";
 
@@ -33,9 +46,11 @@ function readProfile(data) {
 
 try {
   const saved = JSON.parse(localStorage.getItem("driftlink-profiles"));
-  if (saved && Object.hasOwn(profiles, saved.selected)) {
-    selectedProfile = saved.selected;
-    for (const key of Object.keys(profiles)) profiles[key] = readProfile(saved.profiles[key]);
+  if (saved?.profiles) {
+    for (const [key, value] of Object.entries(saved.profiles).slice(0, 30)) {
+      if (key.length <= 28 && value && typeof value === "object") profiles[key] = readProfile(value);
+    }
+    if (Object.hasOwn(profiles, saved.selected)) selectedProfile = saved.selected;
   }
 } catch {}
 let settings = profiles[selectedProfile];
@@ -62,12 +77,14 @@ function element(tag, text, className) {
 }
 
 function buzz() {
-  if (settings.haptics) navigator.vibrate?.(16);
+  if (!settings.haptics) return;
+  if (android) android.buzz(16);
+  else navigator.vibrate?.(16);
 }
 
 function capture(node, start, move, end) {
   node.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || touches.has(event.pointerId)) return;
+    if (arranging || event.button !== 0 || touches.has(event.pointerId)) return;
     event.preventDefault();
     node.setPointerCapture(event.pointerId);
     const entry = {node, start: performance.now()};
@@ -93,6 +110,7 @@ function capture(node, start, move, end) {
 
 function button(label, key, haptic = false) {
   const node = element("button", label, "control");
+  node.dataset.input = key;
   capture(node, (_, entry) => {
     entry.key = key;
     if (haptic) buzz();
@@ -105,6 +123,7 @@ function button(label, key, haptic = false) {
 function stick(axis) {
   const node = element("div", "", "stick");
   node.setAttribute("aria-label", axis === "l" ? "Left stick" : "Right stick");
+  node.dataset.input = axis === "l" ? "LS" : "RS";
   const knob = element("span", "", "knob");
   node.append(knob);
   function update(event, entry) {
@@ -120,21 +139,22 @@ function stick(axis) {
   return node;
 }
 
-function pedal(label, key) {
-  if (key !== "lt" && key !== "rt") {
+function pedal(label, key, channel = "") {
+  if (!channel && key !== "lt" && key !== "rt") {
     const node = button(label, key);
     node.classList.add("pedal");
     return node;
   }
   const node = element("button", label, "control pedal");
-  capture(node, (event, entry) => Object.assign(entry, {trigger: key, power: 1, y0: event.clientY}),
+  capture(node, (event, entry) => Object.assign(entry, {trigger: key, channel, power: 1, y0: event.clientY}),
     (event, entry) => { entry.power = clamp(1 - (event.clientY - entry.y0) / 42, 0, 1); },
     (entry, released) => {
       if (released && entry.power === 1 && performance.now() - entry.start < 95) {
-        taps.set(key, entry.start + 95);
+        taps.set(channel ? channel + ":" + key : key, entry.start + 95);
       }
     });
   node.dataset.pedal = key;
+  node.dataset.input = channel || key;
   return node;
 }
 
@@ -157,26 +177,92 @@ function clearInputs() {
   steer = 0;
 }
 
+function applyPositions() {
+  const bounds = controls.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  const items = controls.querySelectorAll(".control, .stick");
+  items.forEach((node, index) => {
+    const key = String(index);
+    const saved = positions[layout]?.[key] || [0, 0];
+    function move(dx, dy) {
+      node.style.translate = `${dx * bounds.width}px ${dy * bounds.height}px`;
+    }
+    move(saved[0], saved[1]);
+    node.onpointerdown = event => {
+      if (!arranging || event.button !== 0) return;
+      event.preventDefault();
+      node.setPointerCapture(event.pointerId);
+      const box = node.getBoundingClientRect();
+      const baseX = box.left - saved[0] * bounds.width;
+      const baseY = box.top - saved[1] * bounds.height;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      let x = saved[0];
+      let y = saved[1];
+      node.onpointermove = drag => {
+        if (drag.pointerId !== event.pointerId) return;
+        const viewport = controls.getBoundingClientRect();
+        x = clamp(saved[0] + (drag.clientX - startX) / bounds.width,
+          (viewport.left - baseX) / bounds.width, (viewport.right - baseX - box.width) / bounds.width);
+        y = clamp(saved[1] + (drag.clientY - startY) / bounds.height,
+          (viewport.top - baseY) / bounds.height, (viewport.bottom - baseY - box.height) / bounds.height);
+        move(x, y);
+      };
+      node.onlostpointercapture = () => {
+        node.onpointermove = null;
+        saved[0] = x;
+        saved[1] = y;
+        (positions[layout] ??= {})[key] = saved;
+        try { localStorage.setItem("driftlink-layouts-v2", JSON.stringify(positions)); } catch {}
+        updateDiagram();
+      };
+    };
+  });
+  updateDiagram();
+}
+
+function updateDiagram() {
+  const bounds = controls.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  diagram = [...controls.querySelectorAll(".control, .stick")].map(node => {
+    const box = node.getBoundingClientRect();
+    const units = (value, span) => Math.round(clamp(value / span, 0, 1) * 1000);
+    return [(node.getAttribute("aria-label") || node.textContent).slice(0, 22), node.dataset.input || "",
+      units(box.left - bounds.left, bounds.width), units(box.top - bounds.top, bounds.height),
+      units(box.width, bounds.width), units(box.height, bounds.height)];
+  });
+}
+
 function render(next) {
   clearInputs();
   layout = next;
+  controls.dataset.layout = next;
+  if (android && next === "gamepad") android.motion(false);
+  if (android && next !== "gamepad" && tilt) android.motion(true);
+  byId("wheel").setAttribute("aria-pressed", String(next === "wheel"));
   byId("gamepad").setAttribute("aria-pressed", String(next === "gamepad"));
   byId("drive").setAttribute("aria-pressed", String(next === "drive"));
   if (next === "gamepad") {
     controls.replaceChildren(
       group("column side",
-        row(button("LT", "lt"), button("LB", "lb")),
+        row(pedal("LT", "lt"), button("LB", "lb")),
         stick("l"), pad(button("↑", "up"), button("←", "left"), button("→", "right"), button("↓", "down")),
         row(button("L3", "ls"))),
       group("column", row(button("View", "view"), button("Menu", "menu"))),
       group("column side",
-        row(button("RB", "rb"), button("RT", "rt")),
+        row(button("RB", "rb"), pedal("RT", "rt")),
         pad(button("Y", "y"), button("X", "x"), button("B", "b"), button("A", "a")), stick("r"),
         row(button("R3", "rs"))));
+    applyPositions();
     return;
   }
-  const slider = element("div", "Drag to steer", "wheel stick");
+  const slider = element("div", "", "wheel stick");
+  const wheelFace = element("div", "Drag to steer", next === "wheel" ? "wheel-face" : "wheel-strip");
+  slider.append(wheelFace);
+  const angleReadout = element("output", "0°", "angle");
+  angleReadout.id = "angle";
   slider.setAttribute("aria-label", "Touch steering");
+  slider.dataset.input = "steer";
   function steerTouch(event, entry) {
     const rect = slider.getBoundingClientRect();
     entry.wheel = clamp((event.clientX - rect.left) / rect.width * 2 - 1, -1, 1);
@@ -202,24 +288,30 @@ function render(next) {
   motion.onclick = async () => {
     if (tilt) {
       tilt = false;
+      if (android) android.motion(false);
       clearInputs();
       motion.textContent = "Enable tilt";
       motion.setAttribute("aria-pressed", "false");
       hint.textContent = "Touch steering ready";
       return;
     }
-    if (!window.isSecureContext || !window.DeviceOrientationEvent) {
+    if (android && !android.motionAvailable()) {
+      hint.textContent = "No motion sensor detected";
+      return;
+    }
+    if (!android && (!window.isSecureContext || !window.DeviceOrientationEvent)) {
       hint.textContent = "Tilt needs a motion-capable browser on trusted HTTPS";
       return;
     }
     try {
-      if (typeof DeviceOrientationEvent.requestPermission === "function" &&
+      if (!android && typeof DeviceOrientationEvent.requestPermission === "function" &&
           await DeviceOrientationEvent.requestPermission() !== "granted") {
         hint.textContent = "Motion permission denied";
         return;
       }
       clearInputs();
       tilt = true;
+      if (android) android.motion(true);
       motion.textContent = "Tilt on";
       motion.setAttribute("aria-pressed", "true");
       hint.textContent = "Hold the phone upright and tilt left or right";
@@ -229,24 +321,30 @@ function render(next) {
   };
   controls.replaceChildren(
     group("column",
-      pedal("Brake", "lt"), pedal("Clutch", settings.clutch),
+      pedal("Brake", settings.brake, "brake"), pedal("Clutch", settings.clutch, "clutch"),
       row(button("Shift −", settings.shiftDown, true)),
       row(button("Look back", "rs"), button("Menu", "menu"))),
-    group("column", slider, meter, row(motion, recenter), hint),
+    group("column", slider, angleReadout, meter, row(motion, recenter), hint),
     group("column",
-      pedal("Throttle", "rt"), pedal("Handbrake", settings.handbrake),
+      pedal("Throttle", settings.throttle, "throttle"), pedal("Handbrake", settings.handbrake, "handbrake"),
       row(button("Shift +", settings.shiftUp, true)),
-      row(button("Exit car", "y"), button("Camera", "view"))));
+      row(button("Exit car", "y"), button("Camera", settings.camera))));
+  applyPositions();
 }
 
 window.addEventListener("deviceorientation", event => {
-  if (!tilt || layout !== "drive" || !Number.isFinite(event.beta) || !Number.isFinite(event.gamma)) return;
+  if (android || !tilt || layout === "gamepad" || !Number.isFinite(event.beta) || !Number.isFinite(event.gamma)) return;
   const beta = event.beta * Math.PI / 180;
   const gamma = event.gamma * Math.PI / 180;
   const x = -Math.cos(beta) * Math.sin(gamma);
   const y = Math.sin(beta);
   if (Math.hypot(x, y) < 0.24) return;
-  const angle = Math.atan2(x, y) * 180 / Math.PI;
+  receiveAngle(Math.atan2(x, y) * 180 / Math.PI);
+});
+
+function receiveAngle(angle) {
+  if (!tilt || layout === "gamepad" || !Number.isFinite(angle)) return;
+  if (performance.now() - sensorAt > 500) previousAngle = null;
   if (previousAngle !== null) {
     const delta = (angle - previousAngle + 540) % 360 - 180;
     degrees = clamp(degrees + delta, -settings.range / 2, settings.range / 2);
@@ -255,30 +353,46 @@ window.addEventListener("deviceorientation", event => {
   sensorAt = performance.now();
   const hint = byId("motionStatus");
   if (hint) hint.textContent = "Tilt steering active";
-});
+}
+window.driftlinkAngle = receiveAngle;
+
+function neutralFrame() {
+  return {lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, clutch: 0, handbrake: 0,
+    brake: 0, throttle: 0, layout, rtt, diagram, buttons: []};
+}
 
 function getFrame(now) {
-  const frame = {lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, buttons: []};
+  const frame = neutralFrame();
+  if (arranging) return frame;
   const keys = new Set();
   let wheel;
+  function addPedal(channel, key, power) {
+    if (channel) frame[channel] = Math.max(frame[channel], power);
+    if (outputMode === "wheel" && channel) return;
+    if (key === "lt" || key === "rt") frame[key] = Math.max(frame[key], power);
+    else if (power >= 0.2) keys.add(key);
+  }
   for (const entry of touches.values()) {
     if (entry.axis) {
       frame[entry.axis + "x"] = entry.x;
       frame[entry.axis + "y"] = entry.y;
     }
     if (entry.key) keys.add(entry.key);
-    if (entry.trigger) frame[entry.trigger] = Math.max(frame[entry.trigger], entry.power);
+    if (entry.trigger) addPedal(entry.channel, entry.trigger, entry.power);
     if (entry.wheel !== undefined) wheel = entry.wheel;
   }
   for (const [key, until] of taps) {
-    if (until > now) keys.add(key);
-    else taps.delete(key);
+    if (until <= now) taps.delete(key);
+    else if (key.includes(":")) {
+      const [channel, mapping] = key.split(":");
+      addPedal(channel, mapping, 1);
+    } else keys.add(key);
   }
   for (const key of keys) {
     if (key === "lt" || key === "rt") frame[key] = 1;
     else frame.buttons.push(key);
   }
-  if (layout === "drive") {
+  if (layout !== "gamepad") {
     const fresh = tilt && now - sensorAt < 500 && previousAngle !== null;
     const raw = wheel ?? (fresh ? degrees / (settings.range / 2) * (settings.invert ? -1 : 1) : 0);
     const dead = settings.dead / 100;
@@ -287,6 +401,9 @@ function getFrame(now) {
     steer += clamp(desired - steer, -step, step);
     frame.lx = steer;
     byId("steering").value = steer;
+    const displayAngle = Math.round(steer * settings.range / 2);
+    byId("angle").textContent = `${displayAngle}°`;
+    if (layout === "wheel") controls.querySelector(".wheel-face").style.rotate = `${displayAngle}deg`;
     const atCenter = Math.abs(steer) < 0.04;
     if (atCenter && !centered && fresh) buzz();
     centered = atCenter;
@@ -295,7 +412,28 @@ function getFrame(now) {
   return frame;
 }
 
+window.driftlinkResponse = (id, status, body) => {
+  const resolve = androidRequests.get(id);
+  if (resolve) resolve(status, body);
+};
+
 async function post(path, data, session = "") {
+  if (android) {
+    const id = ++requestId;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        androidRequests.delete(id);
+        reject(new Error("Receiver timeout"));
+      }, 1900);
+      androidRequests.set(id, (status, body) => {
+        androidRequests.delete(id);
+        clearTimeout(timeout);
+        if (!status) reject(new Error("Receiver unavailable"));
+        else resolve({ok: status >= 200 && status < 300, status, json: async () => JSON.parse(body)});
+      });
+      android.request(id, endpoint, path, JSON.stringify(data), session);
+    });
+  }
   const abort = new AbortController();
   const timeout = setTimeout(() => abort.abort(), 800);
   try {
@@ -312,7 +450,7 @@ function status(message, connected = false) {
 }
 
 async function keepAwake() {
-  if (!token || document.hidden || (wakeLock && !wakeLock.released)) return;
+  if (android || !token || document.hidden || (wakeLock && !wakeLock.released)) return;
   try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
 }
 
@@ -327,14 +465,14 @@ function release(message) {
 
 setInterval(async () => {
   if (document.hidden || setup.open) return;
-  const frame = tuning.open
-    ? {lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, buttons: []}
-    : getFrame(performance.now());
+  const frame = tuning.open ? neutralFrame() : getFrame(performance.now());
   if (!token || pending) return;
   const session = token;
   pending = true;
   try {
+    const started = performance.now();
     const response = await post("/input", frame, session);
+    rtt = Math.round(performance.now() - started);
     if (!response.ok) throw new Error("Controller session ended");
   } catch {
     if (session === token) release("Disconnected · Pair again in Settings");
@@ -350,16 +488,29 @@ byId("pairing").onsubmit = async event => {
   submit.disabled = true;
   byId("pairError").textContent = "";
   try {
-    const response = await post("/pair", {pin: pin.value});
+    if (android) {
+      const raw = byId("pcAddress").value.trim();
+      const parsed = new URL(raw.includes("://") ? raw : "http://" + raw);
+      if (!/^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname) || parsed.pathname !== "/" ||
+          parsed.username || parsed.password || parsed.search || parsed.hash ||
+          !["http:", "https:"].includes(parsed.protocol)) throw new Error("Use the PC's local IPv4 address.");
+      endpoint = parsed.protocol + "//" + parsed.hostname + ":" + (parsed.port || "8765");
+    }
+    const response = await post("/pair", {pin: pin.value, name: android ? "Android" : "Browser"});
     if (!response.ok) {
       byId("pairError").textContent = response.status === 429 ? "Wait a moment and try again." : "Check the code on your PC.";
       return;
     }
     const paired = await response.json();
     token = paired.token;
+    outputMode = paired.output || "xbox";
+    if (android) {
+      try { localStorage.setItem("driftlink-pc", endpoint); } catch {}
+    }
     pin.value = "";
     setup.close();
-    status("Connected to PC", true);
+    status("Connected · " + outputMode, true);
+    if (outputMode === "wheel" && layout === "gamepad") render("drive");
     void keepAwake();
   } catch {
     byId("pairError").textContent = "PC unavailable. Check your Wi-Fi and keep Driftlink open.";
@@ -371,9 +522,25 @@ byId("pairing").onsubmit = async event => {
 byId("preview").onclick = () => { setup.close(); status("Preview mode"); };
 byId("gamepad").onclick = () => render("gamepad");
 byId("drive").onclick = () => render("drive");
+byId("wheel").onclick = () => render("wheel");
+byId("arrange").onclick = () => {
+  arranging = !arranging;
+  byId("arrange").setAttribute("aria-pressed", String(arranging));
+  byId("arrangeTools").hidden = !arranging;
+  render(layout);
+};
+byId("resetLayout").onclick = () => {
+  delete positions[layout];
+  try { localStorage.setItem("driftlink-layouts-v2", JSON.stringify(positions)); } catch {}
+  render(layout);
+};
+window.addEventListener("resize", () => {
+  if (!arranging && !touches.size) applyPositions();
+});
 byId("settings").onclick = () => { clearInputs(); tuning.showModal(); };
 byId("disconnect").onclick = () => { release("Ready to pair"); tuning.close(); setup.showModal(); };
 byId("fullscreen").onclick = async event => {
+  if (android) { android.immersive(); return; }
   try {
     if (document.fullscreenElement) await document.exitFullscreen();
     else await document.documentElement.requestFullscreen();
@@ -383,6 +550,34 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) release("Paused · Pair again in Settings");
 });
 window.addEventListener("pagehide", () => release("Paused"));
+window.driftlinkPause = () => release("Paused · Connect again");
+if (android) {
+  byId("nativeConnect").hidden = false;
+  connect.hidden = false;
+  pinScreen.hidden = false;
+  pinScreen.onclick = () => android.screenPin();
+  try { byId("pcAddress").value = localStorage.getItem("driftlink-pc") || ""; } catch {}
+  connect.onclick = () => { release("Ready to pair"); setup.showModal(); };
+  let scanId = 0;
+  byId("discover").onclick = () => {
+    byId("discoveryStatus").textContent = "Searching your local network…";
+    byId("discover").disabled = true;
+    android.discover(++scanId);
+  };
+  window.driftlinkDiscovery = (id, results) => {
+    if (id !== scanId) return;
+    byId("discover").disabled = false;
+    const items = results.map(pc => {
+      const choice = element("button", pc.name);
+      choice.onclick = () => { byId("pcAddress").value = pc.address; byId("pin").focus(); };
+      return choice;
+    });
+    byId("pcList").replaceChildren(...items);
+    byId("discoveryStatus").textContent = items.length ? "Choose your PC, then enter its pairing code."
+      : "No PC found. Enter the address shown in the Windows app.";
+    if (results.length === 1) byId("pcAddress").value = results[0].address;
+  };
+}
 window.addEventListener("orientationchange", clearInputs);
 controls.addEventListener("contextmenu", event => event.preventDefault());
 
@@ -393,6 +588,10 @@ function saveProfiles() {
 }
 
 function showSettings() {
+  const profileField = byId("profile");
+  profileField.replaceChildren(...Object.keys(profiles).map(key =>
+    new Option({street: "Street", sim: "Simulator", custom: "Custom"}[key] || key, key)));
+  byId("deleteProfile").disabled = builtIn.has(selectedProfile);
   byId("profile").value = selectedProfile;
   for (const [key, initial] of Object.entries(defaults)) {
     const field = byId(key);
@@ -420,23 +619,46 @@ byId("profile").onchange = event => {
   showSettings();
   saveProfiles();
 };
+byId("createProfile").onclick = () => {
+  const field = byId("profileName");
+  const name = field.value.trim();
+  if (!name || Object.hasOwn(profiles, name) || name.length > 28 || Object.keys(profiles).length >= 30) {
+    byId("profileMessage").textContent = "Choose a new profile name (up to 30 profiles).";
+    return;
+  }
+  selectedProfile = name;
+  settings = profiles[name] = {...settings};
+  field.value = "";
+  showSettings();
+  saveProfiles();
+  byId("profileMessage").textContent = "Profile saved.";
+};
+byId("deleteProfile").onclick = () => {
+  if (builtIn.has(selectedProfile)) return;
+  delete profiles[selectedProfile];
+  selectedProfile = "street";
+  settings = profiles.street;
+  showSettings();
+  saveProfiles();
+};
 byId("exportProfile").onclick = () => {
-  const blob = new Blob([JSON.stringify({app: "Driftlink", version: 1, settings}, null, 2)],
+  const content = JSON.stringify({app: "Driftlink", version: 1, settings}, null, 2);
+  const filename = "driftlink-" + selectedProfile.replace(/[^a-z0-9_-]/gi, "-") + ".json";
+  if (android) { android.saveProfile(filename, content); return; }
+  const blob = new Blob([content],
     {type: "application/json"});
   const url = URL.createObjectURL(blob);
   const link = element("a");
   link.href = url;
-  link.download = `driftlink-${selectedProfile}.json`;
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 };
-byId("importProfile").onclick = () => byId("profileFile").click();
-byId("profileFile").onchange = async event => {
-  const file = event.target.files[0];
-  if (!file) return;
+byId("importProfile").onclick = () => android ? android.openProfile() : byId("profileFile").click();
+window.driftlinkProfileError = () => { byId("profileMessage").textContent = "Could not open the profile file."; };
+window.driftlinkProfile = text => {
   try {
-    if (file.size > 16384) throw new Error();
-    const data = JSON.parse(await file.text());
+    const data = JSON.parse(text);
     if (data?.app !== "Driftlink" || data.version !== 1 || !data.settings ||
         typeof data.settings !== "object" || Array.isArray(data.settings)) throw new Error();
     profiles.custom = readProfile(data.settings);
@@ -445,6 +667,16 @@ byId("profileFile").onchange = async event => {
     showSettings();
     saveProfiles();
     byId("profileMessage").textContent = "Profile loaded into Custom.";
+  } catch {
+    byId("profileMessage").textContent = "Choose a Driftlink profile JSON file.";
+  }
+};
+byId("profileFile").onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    if (file.size > 16384) throw new Error();
+    window.driftlinkProfile(await file.text());
   } catch {
     byId("profileMessage").textContent = "Choose a Driftlink profile JSON file.";
   } finally {
