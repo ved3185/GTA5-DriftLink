@@ -42,6 +42,8 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class MainActivity extends Activity implements SensorEventListener {
     private static final String ORIGIN = "https://driftlink.local";
@@ -49,6 +51,8 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private static final int DISCOVERY_PORT = 8766;
     private final ExecutorService requests = Executors.newSingleThreadExecutor();
     private final ExecutorService scans = Executors.newSingleThreadExecutor();
+    private final ExecutorService inputSender = Executors.newSingleThreadExecutor();
+    private volatile InputChannel inputChannel;
     private WebView web;
     private SensorManager sensors;
     private Sensor steeringSensor;
@@ -123,6 +127,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         super.onResume();
         foreground = true;
         updateSensor();
+        reply("window.driftlinkResume?.()");
     }
 
     @Override protected void onPause() {
@@ -134,6 +139,8 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     @Override protected void onDestroy() {
         sensors.unregisterListener(this);
+        closeInput();
+        inputSender.shutdownNow();
         requests.shutdown();
         scans.shutdownNow();
         web.removeJavascriptInterface("DriftlinkAndroid");
@@ -156,15 +163,17 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private void updateSensor() {
         sensors.unregisterListener(this);
         gravityReady = false;
+        lastSensorMs = 0;
         if (foreground && motionRequested && steeringSensor != null)
-            sensors.registerListener(this, steeringSensor, SensorManager.SENSOR_DELAY_GAME);
+            sensors.registerListener(this, steeringSensor, 8000, 0);
     }
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
     @Override public void onSensorChanged(SensorEvent event) {
         long now = event.timestamp / 1000000;
-        if (now - lastSensorMs < 15) return;
+        if (now - lastSensorMs < 8) return;
+        float deltaMs = lastSensorMs == 0 ? 8 : Math.min(80, now - lastSensorMs);
         lastSensorMs = now;
         float x;
         float y;
@@ -174,8 +183,9 @@ public final class MainActivity extends Activity implements SensorEventListener 
             x = rotation[6]; y = rotation[7]; z = rotation[8];
         } else {
             for (int i = 0; i < 3; i++) {
+                float blend = (float) (1 - Math.exp(-deltaMs / 24.0));
                 gravity[i] = event.sensor.getType() == Sensor.TYPE_ACCELEROMETER && gravityReady
-                    ? .84f * gravity[i] + .16f * event.values[i] : event.values[i];
+                    ? gravity[i] + blend * (event.values[i] - gravity[i]) : event.values[i];
             }
             gravityReady = true;
             x = gravity[0]; y = gravity[1]; z = gravity[2];
@@ -183,6 +193,89 @@ public final class MainActivity extends Activity implements SensorEventListener 
         double norm = Math.sqrt(x*x + y*y + z*z);
         if (norm < .001 || Math.hypot(x, y) / norm < .24) return;
         reply("window.driftlinkAngle?.(" + Math.toDegrees(Math.atan2(-x, y)) + ")");
+    }
+
+    private void closeInput() {
+        InputChannel channel = inputChannel;
+        inputChannel = null;
+        if (channel != null) channel.close();
+    }
+
+    private final class InputChannel {
+        private final DatagramSocket socket;
+        private final int generation;
+        private final AtomicReference<byte[]> newest = new AtomicReference<>();
+        private final AtomicBoolean sending = new AtomicBoolean();
+
+        InputChannel(InetAddress address, int port, int generation) throws java.io.IOException {
+            this.generation = generation;
+            socket = new DatagramSocket();
+            socket.connect(address, port);
+            socket.setSoTimeout(250);
+            Thread receiver = new Thread(this::receive, "driftlink-udp-ack");
+            receiver.setDaemon(true);
+            receiver.start();
+        }
+
+        void offer(byte[] data) {
+            if (socket.isClosed()) return;
+            newest.set(data);
+            scheduleSend();
+        }
+
+        private void scheduleSend() {
+            if (socket.isClosed() || !sending.compareAndSet(false, true)) return;
+            try {
+                inputSender.execute(() -> {
+                    try {
+                        byte[] data;
+                        while (!socket.isClosed() && (data = newest.getAndSet(null)) != null) {
+                            try {
+                                socket.send(new DatagramPacket(data, data.length));
+                            } catch (java.io.IOException ignored) {
+                                // The next snapshot replaces a failed packet. No retransmission queue.
+                            }
+                        }
+                    } finally {
+                        sending.set(false);
+                        if (newest.get() != null && !socket.isClosed()) scheduleSend();
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException closed) {
+                sending.set(false);
+            }
+        }
+
+        private void receive() {
+            byte[] bytes = new byte[256];
+            long lastUpdate = 0;
+            while (!socket.isClosed()) {
+                try {
+                    DatagramPacket packet = new DatagramPacket(bytes, bytes.length);
+                    socket.receive(packet);
+                    JSONObject json = new JSONObject(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8));
+                    long sequence = json.optLong("ack", -1);
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (sequence >= 0 && now - lastUpdate >= 35) {
+                        lastUpdate = now;
+                        reply("window.driftlinkAck?.(" + generation + "," + sequence + ")");
+                    }
+                } catch (SocketTimeoutException ignored) {
+                } catch (org.json.JSONException ignored) {
+                } catch (java.io.IOException error) {
+                    // A temporarily unavailable UDP peer must not permanently kill the channel.
+                    if (socket.isClosed()) break;
+                    android.os.SystemClock.sleep(30);
+                }
+            }
+        }
+
+        boolean isOpen() { return !socket.isClosed(); }
+
+        void close() {
+            socket.close();
+            newest.set(null);
+        }
     }
 
     public final class Bridge {
@@ -222,8 +315,37 @@ public final class MainActivity extends Activity implements SensorEventListener 
             scans.execute(() -> reply("window.driftlinkDiscovery(" + id + "," + search() + ")"));
         }
 
+        @JavascriptInterface public boolean openInput(String endpoint, int port, int generation) {
+            closeInput();
+            try {
+                URL address = new URL(endpoint);
+                if (!"http".equals(address.getProtocol()) ||
+                    !address.getHost().matches("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+") ||
+                    port < 1 || port > 65535) return false;
+                InetAddress peer = InetAddress.getByName(address.getHost());
+                if (!isLocalPeer(peer)) return false;
+                inputChannel = new InputChannel(peer, port, generation);
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface public boolean sendInput(String body) {
+            InputChannel channel = inputChannel;
+            if (channel == null || !channel.isOpen() || body.length() > 2048) return false;
+            byte[] data = body.getBytes(StandardCharsets.UTF_8);
+            if (data.length > 2048) return false;
+            channel.offer(data);
+            return true;
+        }
+
+        @JavascriptInterface public void closeInput() {
+            MainActivity.this.closeInput();
+        }
+
         @JavascriptInterface public void request(int id, String endpoint, String route, String body, String session) {
-            if (!(route.equals("/pair") || route.equals("/input") || route.equals("/release")) ||
+            if (!(route.equals("/pair") || route.equals("/input") || route.equals("/release") || route.equals("/suspend")) ||
                 body.length() > 2048 || session.length() > 64) return;
             requests.execute(() -> {
                 int status = 0;

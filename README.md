@@ -1,17 +1,25 @@
-# Driftlink Personal 2.1
+# Driftlink Personal 2.2
 
 Driftlink Personal is a two-app controller. The Android APK contains its own controls and reads the phone’s motion sensors. The Windows companion receives those controls over your local network. It has a live monitor and outputs Xbox gamepad or vJoy inputs, depending on your selection.
 
-## Updating from 2.0
+## Updating from 2.1
 
-Install the new APK over the old app to keep your paired address and profiles. Start with the new default control positions and use Arrange to save any changes. On Windows, extract the new ZIP. You can keep your existing driver installation.
+Install the new APK alongside the prior app (the Android signing identity has changed). Open the app labeled **Driftlink 2.2**. Your old app and profiles remain available; use Export profile in 2.1 for each profile and Import profile in 2.2, then Save as new if desired. Pair to the updated Windows receiver. You can keep your existing drivers and use the same private-network firewall setup.
+
+## Connection and tilt improvements
+
+- Android sends latest controller snapshots over UDP on the existing discovery port (8766). It automatically uses HTTP (8765) when UDP is blocked. Trusted HTTPS connections continue using HTTP over TLS.
+- A short signal interruption releases held controls on the PC after approximately 350 ms, but the authenticated pairing remains valid for up to ten minutes of inactivity. On reception, live controls resume automatically. Explicitly disconnecting, stopping the receiver or pairing another device ends the session.
+- Returning to the app after a brief pause resumes an existing session when it is still available. The receiver clears held inputs while paused.
+- Tilt uses higher-rate sensor sampling when hardware permits, adaptive smoothing and improved steering response. **Normal** balances responsiveness and stability. **Fast** reduces smoothing further. The steering range, reverse direction and dead zone still work the same way.
+- The displayed milliseconds are locally measured round-trip times. Actual responsiveness depends on the phone, Wi-Fi and the game.
 
 ## First setup for GTA V
 
-1. On an x64 Windows 10 or 11 laptop, extract **Driftlink_Personal_2.1_Windows.zip** and open **Driftlink_Personal → Windows**. Install [64-bit Python 3.12](https://www.python.org/downloads/windows/) with Tcl/Tk included.
+1. On an x64 Windows 10 or 11 laptop, extract **Driftlink_Personal_2.2_Windows.zip** and open **Driftlink_Personal → Windows**. Install [64-bit Python 3.12](https://www.python.org/downloads/windows/) with Tcl/Tk included.
 2. Install the signed [ViGEmBus 1.22.0 driver](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0) if needed. This requires Windows administrator approval. ViGEmBus is the retired driver used for Xbox output.
 3. Run **Setup-Windows.cmd** once. After it finishes, run **Start-Driftlink.cmd**. Select **Xbox gamepad**, then click **Start receiver**.
-4. On Android 8 or later, download **Driftlink_Personal_2.1_Android.apk** onto your phone and open the file to install it. If Android asks, allow app installs from the browser or file manager you used. Open **Driftlink Personal** once installed.
+4. On Android 8 or later, download **Driftlink_Personal_2.2_Android.apk** onto your phone and open the file to install it. If Android asks, allow app installs from the browser or file manager you used. Open **Driftlink Personal** once installed.
 5. On your own Wi-Fi, tap **Find my PC** on Android. Choose your laptop by name and enter the eight-digit code shown in the Windows app. You can also paste the **Manual address** from the PC app. The Android app opens locally even before the connection is available.
 6. Use **Gamepad**. Press **A** or move a stick. Confirm the Windows monitor reacts, then click **Windows controller test** and check the virtual Xbox controller. Open GTA V Story Mode and test walking, camera, and driving.
 
@@ -32,7 +40,7 @@ Install the new APK over the old app to keep your paired address and profiles. S
 - Touch a pedal for full input and drag downward for partial pressure. Xbox only has two analog triggers; additional pedals can use the regular button mappings. The vJoy mode keeps all four pedals as independent analog inputs.
 - Tap **Arrange**, drag the playing controls, then tap **Done arranging** to return to play. Each layout remembers its control positions. Use **Reset layout** while arranging to restore the standard positions.
 - In Settings save named profiles for steering and mapped driving controls, or import and export JSON. **Lock layout** keeps mode and settings buttons from interrupting play. Android enters immersive mode when you connect or preview. **Fullscreen** in Settings toggles immersive mode. **Pin Android app** uses Android screen pinning if it is available.
-- The receiver clears held inputs on disconnect. After returning from another app, use **Connect** to pair again.
+- The receiver clears held inputs on signal loss. Returning from another app attempts to resume the existing pairing; use Connect only if the session expired or the receiver was restarted.
 
 ## Optional vJoy wheel output
 
@@ -48,10 +56,10 @@ Install [vJoy](https://github.com/BrunnerInnovation/vJoy/releases). In Configure
 
 The Windows window mirrors the phone control positions and shows active controls. **Save diagnostics** writes a local text file without the pairing PIN. The custom button editor is on the phone. Windows output requires the respective third-party driver and has not been hardware-tested here. Simulator-specific automatic game detection, game-driven force feedback, and the truck simulator mouse fix are outside this build.
 
-## Version 2.1 downloads
+## Version 2.2 downloads
 
-- [Driftlink_Personal_2.1_Android.apk](https://github.com/ved3185/GTA5-DriftLink/releases/download/v2.1/Driftlink_Personal_2.1_Android.apk)
-- [Driftlink_Personal_2.1_Windows.zip](https://github.com/ved3185/GTA5-DriftLink/releases/download/v2.1/Driftlink_Personal_2.1_Windows.zip)
-- [SHA256SUMS.txt](https://github.com/ved3185/GTA5-DriftLink/releases/download/v2.1/SHA256SUMS.txt)
+- [Driftlink_Personal_2.2_Android.apk](https://github.com/ved3185/GTA5-DriftLink/releases/download/v2.2/Driftlink_Personal_2.2_Android.apk)
+- [Driftlink_Personal_2.2_Windows.zip](https://github.com/ved3185/GTA5-DriftLink/releases/download/v2.2/Driftlink_Personal_2.2_Windows.zip)
+- [SHA256SUMS.txt](https://github.com/ved3185/GTA5-DriftLink/releases/download/v2.2/SHA256SUMS.txt)
 
 [All versions](https://github.com/ved3185/GTA5-DriftLink/releases). Original deliverable, experimental; hardware checks remain separate.

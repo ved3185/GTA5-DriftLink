@@ -170,7 +170,9 @@ class Desktop:
                 continue
             if kind == "data" and "output" in value:
                 self.data = value
-                state = f"{value['name']} connected  ·  {value['rtt']:.0f} ms" if value["paired"] else "Waiting for Android"
+                state = (f"{value['name']} · {value.get('transport') or 'Online'} · {value['rtt']:.0f} ms" if value["paired"]
+                         else "Signal paused · waiting for reconnect" if value.get("session_retained")
+                         else "Waiting for Android")
                 self.status.set(value["error"] or f"{value['output'].title()}  ·  {state}")
                 self.pin.set(value["pin"])
                 self.addresses.set("\n".join(value["urls"]) or "No LAN address found")
@@ -285,7 +287,7 @@ class Desktop:
         if file:
             report = [line for line in self.logs if not line.startswith("Pairing code:")]
             try:
-                Path(file).write_text("\n".join(["Driftlink Personal 2.1", self.status.get(), *report]), encoding="utf-8")
+                Path(file).write_text("\n".join(["Driftlink Personal 2.2", self.status.get(), *report]), encoding="utf-8")
             except OSError as error:
                 messagebox.showerror("Driftlink", str(error))
 

@@ -36,6 +36,9 @@ def parse_frame(data):
 
 
 NEUTRAL = (0, 0, 0, 0, 0, 0, 0)
+# Stop stale controls promptly, without invalidating the pairing during Wi-Fi hiccups.
+INPUT_TIMEOUT = 0.35
+SESSION_TIMEOUT = 600.0
 
 
 class Output:
@@ -81,6 +84,10 @@ class Controller:
         self.token = ""
         self.last_seen = 0
         self.next_pair = 0
+        self.last_sequence = -1
+        self.active = False
+        self.udp_port = None
+        self.transport = ""
         self.layout = "gamepad"
         self.name = ""
         self.round_trip = 0
@@ -88,7 +95,7 @@ class Controller:
         self.diagram = []
         self.lock = threading.Lock()
 
-    def post(self, route, data, token):
+    def post(self, route, data, token, transport="HTTP"):
         with self.lock:
             now = time.monotonic()
             if route == "/pair":
@@ -104,20 +111,43 @@ class Controller:
                 self.name = str(data.get("name", "Phone"))[:48]
                 self.token = secrets.token_urlsafe(32)
                 self.last_seen = now
-                return 200, {"token": self.token, "output": self.output.mode}
-            if not self.token or not token.isascii() or not hmac.compare_digest(self.token, token):
+                self.last_sequence = -1
+                self.transport = ""
+                self.active = True
+                return 200, {"token": self.token, "output": self.output.mode,
+                             "udp_port": self.udp_port}
+            if (not self.token or not isinstance(token, str) or not token.isascii()
+                    or not hmac.compare_digest(self.token, token)):
                 return 401, {}
             if route == "/release":
                 self.output.write(NEUTRAL)
+                self.active = False
                 self.token = ""
                 return 200, {}
+
+            sequence = data.get("seq")
+            if sequence is not None:
+                if type(sequence) is not int or not 0 <= sequence < 2**53:
+                    raise ValueError("Invalid sequence")
+                if sequence < self.last_sequence or (sequence == self.last_sequence and route != "/suspend"):
+                    return 200, {"seq": sequence}
+            elif route == "/suspend" or self.last_sequence >= 0:
+                raise ValueError("Missing sequence")
+
+            if route == "/suspend":
+                self.output.write(NEUTRAL)
+                self.active = False
+                self.last_seen = now
+                self.last_sequence = sequence
+                return 200, {"seq": sequence}
+
             frame = parse_frame(data)
             if self.output.mode == "wheel":
                 frame = frame[:4] + (axis(data.get("brake", frame[4]), 0),
                     axis(data.get("throttle", frame[5]), 0), frame[6])
             pedals = tuple(axis(data.get(key, 0), 0) for key in ("clutch", "handbrake"))
             layout = data.get("layout", "gamepad")
-            diagram = data.get("diagram", [])
+            diagram = data.get("diagram")
             if (type(diagram) is list and len(diagram) <= 24 and
                     all(type(item) is list and len(item) == 6 and
                         all(isinstance(label, str) and len(label) <= 22 for label in item[:2]) and
@@ -129,19 +159,51 @@ class Controller:
                 self.layout = layout
             if type(latency) in (int, float) and 0 <= latency <= 2000:
                 self.round_trip = latency
-            self.output.write(frame, pedals)
+            # Avoid driver work and lock contention when nothing changed.
+            if not self.active or frame != self.output.last or pedals != self.output.pedals:
+                self.output.write(frame, pedals)
             self.last_seen = now
-            return 200, {}
+            self.active = True
+            self.transport = transport
+            self.error = ""
+            if sequence is not None:
+                self.last_sequence = sequence
+            return 200, {"seq": sequence}
+
+    def receive_datagram(self, message):
+        """Accept an authenticated, sequenced control frame from the LAN."""
+        try:
+            packet = json.loads(message)
+            if type(packet) is not dict or packet.get("driftlink") != 22:
+                return None
+            sequence = packet.get("seq")
+            if type(sequence) is not int or not 0 <= sequence < 2**53:
+                return None
+            status, _ = self.post("/input", packet, packet.get("session"), transport="UDP")
+            if status != 200:
+                return None  # Invalid tokens do not get a reply.
+            return json.dumps({"ack": sequence}, separators=(",", ":")).encode()
+        except (ValueError, TypeError, KeyError, OverflowError, UnicodeError):
+            return None
+        except OSError as error:
+            self.error = str(error)
+            return None
+
+    def expire(self, now):
+        with self.lock:
+            if self.token and self.active and now - self.last_seen > INPUT_TIMEOUT:
+                try:
+                    self.output.write(NEUTRAL)
+                except OSError as error:
+                    self.error = str(error)
+                else:
+                    self.active = False
+            if self.token and now - self.last_seen > SESSION_TIMEOUT and not self.active:
+                self.token = ""
 
     def watchdog(self, stop):
-        while not stop.wait(0.05):
-            with self.lock:
-                if self.token and time.monotonic() - self.last_seen > 0.40:
-                    try:
-                        self.output.write(NEUTRAL)
-                    except OSError as error:
-                        self.error = str(error)
-                    self.token = ""
+        while not stop.wait(0.025):
+            self.expire(time.monotonic())
 
 
 class Server(ThreadingHTTPServer):
@@ -198,7 +260,8 @@ class Handler(BaseHTTPRequestHandler):
         if local and self.path == "/status":
             with self.server.controller.lock:
                 controller = self.server.controller
-                payload = {"frame": controller.output.last, "paired": bool(controller.token),
+                payload = {"frame": controller.output.last, "paired": bool(controller.token and controller.active),
+                           "session_retained": bool(controller.token), "transport": controller.transport,
                            "pin": controller.pin, "urls": self.server.urls,
                            "demo": controller.output.mode == "preview", "output": controller.output.mode,
                            "pedals": controller.output.pedals, "layout": controller.layout,
@@ -213,7 +276,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, (ROOT / "web" / name).read_bytes(), content_type + "; charset=utf-8")
 
     def do_POST(self):
-        if self.path not in ("/pair", "/input", "/release"):
+        if self.path not in ("/pair", "/input", "/release", "/suspend"):
             self.send(404, b"{}", "application/json")
             return
         scheme = "https" if self.server.secure else "http"
@@ -306,8 +369,13 @@ def main():
         stop = threading.Event()
         worker = threading.Thread(target=server.controller.watchdog, args=(stop,), daemon=True)
         worker.start()
+        def discovery_ready(port):
+            server.controller.udp_port = None if server.secure else port
+
         discovery = threading.Thread(target=listen, args=(stop, server.server_port, server.secure,
-            socket.gethostname(), args.bind), kwargs={"report": lambda message: print(message, flush=True)}, daemon=True)
+            socket.gethostname(), args.bind), kwargs={"report": lambda message: print(message, flush=True),
+            "receive_input": None if server.secure else server.controller.receive_datagram,
+            "ready": discovery_ready}, daemon=True)
         discovery.start()
         print("Receiver ready", flush=True)
         if args.parent_pipe:

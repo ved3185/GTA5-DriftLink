@@ -10,18 +10,30 @@ LOCAL_NETWORKS = tuple(map(ipaddress.ip_network, (
 )))
 
 
-def listen(stop, port, tls, name, bind="0.0.0.0", report=lambda _: None):
+def listen(stop, port, tls, name, bind="0.0.0.0", report=lambda _: None,
+           receive_input=None, ready=lambda _: None):
     payload = json.dumps({"driftlink": 2, "port": port, "tls": tls, "name": name[:64]}).encode()
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
             connection.bind((bind, DISCOVERY_PORT))
-            connection.settimeout(.25)
+            connection.settimeout(.1)
+            ready(DISCOVERY_PORT)
             while not stop.is_set():
                 try:
-                    message, peer = connection.recvfrom(64)
+                    message, peer = connection.recvfrom(65535)
                 except socket.timeout:
                     continue
-                if message == QUERY and any(ipaddress.ip_address(peer[0]) in network for network in LOCAL_NETWORKS):
-                    connection.sendto(payload, peer)
+                if not any(ipaddress.ip_address(peer[0]) in network for network in LOCAL_NETWORKS):
+                    continue
+                reply = payload if message == QUERY else (
+                    receive_input(message) if receive_input and len(message) <= 2048 else None)
+                if reply:
+                    try:
+                        connection.sendto(reply, peer)
+                    except OSError:
+                        # A departing peer cannot take down discovery or other input sessions.
+                        pass
     except OSError as error:
-        report(f"Automatic discovery unavailable ({error}). Use the PC address.")
+        report(f"UDP unavailable ({error}). Use the PC address; HTTP fallback will still work.")
+    finally:
+        ready(None)

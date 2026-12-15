@@ -59,7 +59,20 @@ try {
 let settings = profiles[selectedProfile];
 let layout = "gamepad";
 let token = "";
-let pending = false;
+let pending = null;
+let generation = 0;
+let sequence = 0;
+let suspended = false;
+let udp = false;
+let udpStarted = 0;
+let lastUdpAck = 0;
+let lastContact = 0;
+let retryAt = 0;
+let lastDiagram = null;
+let diagramSentAt = 0;
+let displayAt = 0;
+let connectionLabel = "";
+const sentFrames = new Map();
 let wakeLock;
 let tilt = false;
 let previousAngle = null;
@@ -407,7 +420,11 @@ window.addEventListener("deviceorientation", event => {
 
 function receiveAngle(angle) {
   if (!tilt || layout === "gamepad" || !Number.isFinite(angle)) return;
-  if (performance.now() - sensorAt > 500) previousAngle = null;
+  if (performance.now() - sensorAt > 500) {
+    previousAngle = null;
+    degrees = 0;
+    steer = 0;
+  }
   if (previousAngle !== null) {
     const delta = (angle - previousAngle + 540) % 360 - 180;
     degrees = clamp(degrees + delta, -settings.range / 2, settings.range / 2);
@@ -415,7 +432,8 @@ function receiveAngle(angle) {
   previousAngle = angle;
   sensorAt = performance.now();
   const hint = byId("motionStatus");
-  if (hint) hint.textContent = "Tilt steering active";
+  if (hint && hint.textContent !== "Tilt steering active")
+    hint.textContent = "Tilt steering active";
 }
 window.driftlinkAngle = receiveAngle;
 
@@ -460,15 +478,25 @@ function getFrame(now) {
     const raw = wheel ?? (fresh ? degrees / (settings.range / 2) * (settings.invert ? -1 : 1) : 0);
     const dead = settings.dead / 100;
     const desired = Math.sign(raw) * Math.pow(Math.max(0, (Math.abs(raw) - dead) / (1 - dead)), settings.curve);
-    const step = settings.speed * Math.min(0.06, (now - tickAt) / 1000);
-    steer += clamp(desired - steer, -step, step);
+    // Adaptive smoothing: fine movements stay steady, deliberate turns respond immediately.
+    // An exponential filter is independent of the actual timer cadence.
+    const elapsed = clamp((now - tickAt) / 1000, 0, 0.09);
+    const timeConstant = settings.speed === 1.5 ? 0.075 : settings.speed === 12 ? 0.010 : 0.022;
+    const gain = 1 + Math.min(2, Math.abs(desired - steer) * 3);
+    const blend = -Math.expm1(-elapsed * gain / timeConstant);
+    steer += (desired - steer) * blend;
+    if (Math.abs(desired - steer) < 0.0005) steer = desired;
+    if (tilt && wheel === undefined && !fresh) steer = 0;
     frame.lx = steer;
-    const axis = byId("steering");
-    axis.style.setProperty("--steering", `${50 + steer * 50}%`);
-    axis.setAttribute("aria-valuenow", String(Math.round(steer * 100)));
-    const displayAngle = Math.round(steer * settings.range / 2);
-    byId("angle").textContent = `${displayAngle}°`;
-    if (layout === "wheel") controls.querySelector(".wheel-face").style.rotate = `${displayAngle}deg`;
+    if (now - displayAt >= 16) {
+      const axis = byId("steering");
+      axis.style.setProperty("--steering", `${50 + steer * 50}%`);
+      axis.setAttribute("aria-valuenow", String(Math.round(steer * 100)));
+      const displayAngle = Math.round(steer * settings.range / 2);
+      byId("angle").textContent = `${displayAngle}°`;
+      if (layout === "wheel") controls.querySelector(".wheel-face").style.rotate = `${displayAngle}deg`;
+      displayAt = now;
+    }
     const atCenter = Math.abs(steer) < 0.04;
     if (atCenter && !centered && fresh) buzz();
     centered = atCenter;
@@ -510,6 +538,8 @@ async function post(path, data, session = "") {
 }
 
 function status(message, connected = false) {
+  if (connectionLabel === message) return;
+  connectionLabel = message;
   networkDelay.hidden = !connected;
   if (!connected) networkDelay.textContent = "";
   statusText.textContent = message;
@@ -524,33 +554,128 @@ async function keepAwake() {
 function release(message) {
   const session = token;
   token = "";
+  generation++;
+  pending = null;
+  udp = false;
+  sentFrames.clear();
+  android?.closeInput?.();
   clearInputs();
   wakeLock?.release().catch(() => {});
   if (session) void post("/release", {}, session).catch(() => {});
   status(message);
 }
 
-setInterval(async () => {
-  if (document.hidden || setup.open) return;
-  const frame = tuning.open ? neutralFrame() : getFrame(performance.now());
-  if (!token || pending) return;
-  const session = token;
-  pending = true;
-  try {
-    const started = performance.now();
-    const response = await post("/input", frame, session);
-    rtt = Math.round(performance.now() - started);
-    if (session === token && started - telemetryAt > 400) {
-      networkDelay.textContent = `${rtt} ms`;
-      telemetryAt = started;
-    }
-    if (!response.ok) throw new Error("Controller session ended");
-  } catch {
-    if (session === token) release("Disconnected · Pair again in Settings");
-  } finally {
-    pending = false;
+function suspend() {
+  if (suspended) return;
+  suspended = true;
+  clearInputs();
+  wakeLock?.release().catch(() => {});
+  if (!token) return;
+  const seq = ++sequence;
+  if (udp) {
+    const frame = neutralFrame();
+    delete frame.diagram;
+    android.sendInput(JSON.stringify({...frame, driftlink: 22, session: token, seq}));
   }
-}, 16);
+  // Retain pairing, but set a sequence barrier so a delayed input cannot undo the pause.
+  void post("/suspend", {seq}, token).catch(() => {});
+  status("Paused · will reconnect");
+}
+
+function resume() {
+  if (!suspended || document.hidden) return;
+  suspended = false;
+  retryAt = 0;
+  lastUdpAck = 0;
+  lastContact = performance.now();
+  udpStarted = lastContact;
+  if (token) {
+    status("Reconnecting…");
+    void keepAwake();
+  }
+}
+
+function contact(transport, started) {
+  if (!token || suspended) return;
+  const now = performance.now();
+  lastContact = now;
+  rtt = Math.max(0, Math.round(now - started));
+  status("Connected · " + transport, true);
+  if (now - telemetryAt >= 160) {
+    networkDelay.textContent = `${rtt} ms`;
+    telemetryAt = now;
+  }
+}
+
+window.driftlinkAck = (channelGeneration, ack) => {
+  if (!token || !udp || channelGeneration !== generation || suspended) return;
+  const started = sentFrames.get(ack);
+  if (started === undefined) return;
+  lastUdpAck = performance.now();
+  for (const key of sentFrames.keys()) if (key <= ack) sentFrames.delete(key);
+  contact("UDP", started);
+};
+
+function currentFrame(now) {
+  const frame = tuning.open ? neutralFrame() : getFrame(now);
+  // Round analog values to keep frequent packets compact. Retransmit layout metadata
+  // occasionally so losing a single packet cannot permanently desync the PC preview.
+  for (const key of ["lx", "ly", "rx", "ry", "lt", "rt", "clutch", "handbrake", "brake", "throttle"])
+    frame[key] = Math.round(frame[key] * 10000) / 10000;
+  frame.seq = ++sequence;
+  if (diagram !== lastDiagram || now - diagramSentAt >= 1000) {
+    lastDiagram = diagram;
+    diagramSentAt = now;
+  } else {
+    delete frame.diagram;
+  }
+  return frame;
+}
+
+async function pumpInput() {
+  if (document.hidden || suspended || setup.open) return;
+  const now = performance.now();
+  if (!token) {
+    if (!tuning.open && now - displayAt >= 16) getFrame(now);
+    return;
+  }
+  const session = token;
+  const activeGeneration = generation;
+  const frame = currentFrame(now);
+  if (udp) {
+    const packet = JSON.stringify({...frame, driftlink: 22, session});
+    const offered = android.sendInput(packet);
+    if (offered) {
+      sentFrames.set(frame.seq, now);
+      while (sentFrames.size > 160) sentFrames.delete(sentFrames.keys().next().value);
+      if (now - (lastUdpAck || udpStarted) < 350) return;
+    }
+  }
+  // HTTP is retained as a fallback, including browsers and HTTPS connections.
+  // Never queue old input frames behind a stalled HTTP request.
+  if (now - lastContact > 450) status("Reconnecting…");
+  if (pending || now < retryAt) return;
+  pending = {generation: activeGeneration};
+  const inFlight = pending;
+  try {
+    const response = await post("/input", frame, session);
+    if (session !== token || activeGeneration !== generation || suspended) return;
+    if (response.status === 401) {
+      // A recent UDP acknowledgement means a newer session is still working.
+      if (!lastUdpAck || performance.now() - lastUdpAck > 350) release("Session expired · Connect again");
+    } else if (response.ok) {
+      if (!lastUdpAck || performance.now() - lastUdpAck >= 350) contact("HTTP", now);
+    } else {
+      retryAt = performance.now() + 100;
+    }
+  } catch {
+    if (session === token && activeGeneration === generation) retryAt = performance.now() + 100;
+  } finally {
+    if (pending === inFlight) pending = null;
+  }
+}
+
+setInterval(() => { void pumpInput(); }, android ? 8 : 16);
 
 byId("pairing").onsubmit = async event => {
   event.preventDefault();
@@ -574,6 +699,18 @@ byId("pairing").onsubmit = async event => {
     }
     const paired = await response.json();
     token = paired.token;
+    generation++;
+    sequence = 0;
+    pending = null;
+    suspended = false;
+    retryAt = 0;
+    sentFrames.clear();
+    lastUdpAck = 0;
+    lastContact = performance.now();
+    udpStarted = lastContact;
+    lastDiagram = null;
+    udp = Boolean(android?.openInput && paired.udp_port &&
+      android.openInput(endpoint, paired.udp_port, generation));
     outputMode = paired.output || "xbox";
     if (android) {
       try { localStorage.setItem("driftlink-pc", endpoint); } catch {}
@@ -650,10 +787,12 @@ byId("fullscreen").onclick = async event => {
   } catch { event.target.textContent = "Fullscreen unavailable"; }
 };
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) release("Paused · Pair again in Settings");
+  if (document.hidden) suspend();
+  else resume();
 });
-window.addEventListener("pagehide", () => release("Paused"));
-window.driftlinkPause = () => release("Paused · Connect again");
+window.addEventListener("pagehide", suspend);
+window.driftlinkPause = suspend;
+window.driftlinkResume = resume;
 if (android) {
   byId("nativeConnect").hidden = false;
   connect.hidden = false;
