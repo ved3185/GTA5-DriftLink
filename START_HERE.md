@@ -1,4 +1,4 @@
-# Driftlink Personal 3.0.2 (Windows network patch)
+# Driftlink Personal 3.0.3 (USB Direct)
 
 Driftlink Personal is a two-app controller. The Android APK contains its own controls and reads the phone’s motion sensors. The Windows companion receives those controls over your local network. It has a live monitor and outputs Xbox gamepad or vJoy inputs, depending on your selection.
 
@@ -32,7 +32,7 @@ Stop the old Windows receiver, extract the new ZIP, and start the companion in t
 
 ## First setup for GTA V
 
-1. On an x64 Windows 10 or 11 laptop, extract **Driftlink_Personal_3.0.1_Windows.zip** and open **Driftlink_Personal → Windows**. Install [64-bit Python 3.12](https://www.python.org/downloads/windows/) with Tcl/Tk included.
+1. On an x64 Windows 10 or 11 laptop, extract **Driftlink_Personal_3.0.3_Windows.zip** and open **Driftlink_Personal → Windows**. Install [64-bit Python 3.12](https://www.python.org/downloads/windows/) with Tcl/Tk included.
 2. Install the signed [ViGEmBus 1.22.0 driver](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0) if needed. This requires Windows administrator approval. ViGEmBus is the retired driver used for Xbox output.
 3. Run **Setup-Windows.cmd** once. After it finishes, run **Start-Driftlink.cmd**. Select **Xbox gamepad**, then click **Start receiver**.
 4. On Android 8 or later, download **Driftlink_Personal_3.0_Android.apk** onto your phone and open the file to install it. If Android asks, allow app installs from the browser or file manager you used. Open **Driftlink Personal** once installed.
@@ -89,3 +89,6 @@ The Windows window mirrors the phone control positions and shows active controls
 
 ## 3.0.2 network repair
 Run Windows/Repair-Tailscale.cmd after starting the receiver; see Windows/TAILSCALE_REPAIR_README.txt. Android 3.0 is unchanged.
+
+## 3.0.3 USB Direct (no Wi-Fi/VPN/tethering)
+Read Windows/USB_DIRECT_README.txt, install official Android Platform-Tools, enable USB debugging, and run Windows/Start-USB-Direct.cmd. Android browser controller uses http://127.0.0.1:8765/. Native game rumble is not available over the browser path.

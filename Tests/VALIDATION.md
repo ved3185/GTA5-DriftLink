@@ -14,3 +14,8 @@ Run Python tests from the project folder: `python -m unittest discover -s Tests 
 - Python modules and dashboard JavaScript compiled/syntax-checked.
 - The Android manifest, Java source, web controller assets and encrypted relay server files remain byte-identical to 3.0.
 - Full browser rendering, Windows batch execution, installer/dependency downloads, physical driver and gameplay still require a Windows device check. The graphical browser executable was unavailable in the test environment.
+
+# 3.0.2 and 3.0.3 validation
+- 3.0.2: original 20 receiver/launcher tests passed. Firewall-repair script scope was statically checked; Windows PowerShell execution and campus/Tailscale connectivity still need real-device testing.
+- 3.0.3: 27 automated tests passed (including simulated ADB mapping creation, cleanup, conflicts, reconnect, and actual localhost receiver pairing, input and neutralization). Physical USB, Chrome sensor motion and Windows/GTA V driver output remain unverified.
+- Repository integration: original packages and source snapshots preserved in version order. Latest combined Windows ZIP is a convenience assembly of the 3.0.1 base and two patches, not a newly signed APK.
