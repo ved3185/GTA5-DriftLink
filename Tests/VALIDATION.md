@@ -7,3 +7,10 @@
 - Android APK compiled, signed and verified with the existing 2.3 certificate. Embedded assets match the source.
 - Not yet verified: real Android vibrator/motion sensor, Windows driver output, GTA V, Tailscale or other public-network connections, iPhone/Safari and deployed Docker/Caddy relay. These require the target devices and approved network/server access.
 Run Python tests from the project folder: `python -m unittest discover -s Tests -v` after installing cryptography and websockets.
+
+# 3.0.1 Windows startup hotfix
+- 20 automated Python tests passed (13 original regression tests and 7 launcher tests).
+- A real no-display startup exercised the fallback menu and local HTTP receiver, with pairing, controller input and rumble-test requests; the dashboard JavaScript was exercised using a DOM test double, including relay and Tailscale UI state. Direct desktop.py invocation also correctly falls back when Tk cannot open a window.
+- Python modules and dashboard JavaScript compiled/syntax-checked.
+- The Android manifest, Java source, web controller assets and encrypted relay server files remain byte-identical to 3.0.
+- Full browser rendering, Windows batch execution, installer/dependency downloads, physical driver and gameplay still require a Windows device check. The graphical browser executable was unavailable in the test environment.

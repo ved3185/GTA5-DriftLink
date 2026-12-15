@@ -1,6 +1,13 @@
-# Driftlink Personal 3.0
+# Driftlink Personal 3.0.1 (Windows hotfix)
 
 Driftlink Personal is a two-app controller. The Android APK contains its own controls and reads the phone’s motion sensors. The Windows companion receives those controls over your local network. It has a live monitor and outputs Xbox gamepad or vJoy inputs, depending on your selection.
+
+## Windows startup fix: missing Tkinter
+**Your Android 3.0 APK is unchanged.** This Windows-only patch checks installed 64-bit Python interpreters and prefers one with a working Tkinter installation (Python 3.12 or 3.11 recommended). Run Setup-Windows.cmd again from the newly extracted folder. Start-Driftlink.cmd opens the native window when available; if Tkinter is missing it automatically opens the console menu for the browser dashboard instead. You may also use Start-Browser-Dashboard.cmd deliberately. Choose Xbox gamepad for GTA V or Preview to test without a driver, and leave the optional relay URL blank when using local Wi-Fi or Tailscale.
+
+To restore the desktop app: Windows Settings → Apps → Installed apps → Python → Modify (or run the original Python installer and choose Modify). Enable **Tcl/Tk and IDLE**, finish the installer, and rerun setup. If the installer does not offer Modify, install a standard 64-bit Python from [python.org](https://www.python.org/downloads/windows/) with Tcl/Tk and pip enabled. You can verify Tkinter by running `py -3.12 -m tkinter` in Command Prompt, if you installed Python 3.12. A small demonstration window should appear. Do not install an unrelated package named tkinter from pip.
+
+The browser fallback uses the same controller receiver and local-only status/dashboard. With the console menu, select **Allow private LAN / Tailscale** if required (Windows administrator approval). Start the receiver and open http://127.0.0.1:8765/desktop on your laptop if the browser does not open automatically; use the pairing code and PC address displayed there. Stop with Ctrl+C in the console. For the optional private relay, enter your own HTTPS relay address before starting; the local dashboard displays its invitation and QR. No connected-game behavior, phone assets, port or encryption protocol has changed.
 
 ## Updating from 2.2 or 2.3
 
@@ -25,7 +32,7 @@ Stop the old Windows receiver, extract the new ZIP, and start the companion in t
 
 ## First setup for GTA V
 
-1. On an x64 Windows 10 or 11 laptop, extract **Driftlink_Personal_3.0_Windows.zip** and open **Driftlink_Personal → Windows**. Install [64-bit Python 3.12](https://www.python.org/downloads/windows/) with Tcl/Tk included.
+1. On an x64 Windows 10 or 11 laptop, extract **Driftlink_Personal_3.0.1_Windows.zip** and open **Driftlink_Personal → Windows**. Install [64-bit Python 3.12](https://www.python.org/downloads/windows/) with Tcl/Tk included.
 2. Install the signed [ViGEmBus 1.22.0 driver](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0) if needed. This requires Windows administrator approval. ViGEmBus is the retired driver used for Xbox output.
 3. Run **Setup-Windows.cmd** once. After it finishes, run **Start-Driftlink.cmd**. Select **Xbox gamepad**, then click **Start receiver**.
 4. On Android 8 or later, download **Driftlink_Personal_3.0_Android.apk** onto your phone and open the file to install it. If Android asks, allow app installs from the browser or file manager you used. Open **Driftlink Personal** once installed.
@@ -80,11 +87,11 @@ Install [vJoy](https://github.com/BrunnerInnovation/vJoy/releases). In Configure
 
 The Windows window mirrors the phone control positions and shows active controls. **Save diagnostics** writes a local text file without the pairing PIN. The custom button editor is on the phone. Windows output requires the respective third-party driver and has not been hardware-tested here. Simulator-specific automatic game detection, game-driven force feedback, and the truck simulator mouse fix are outside this build.
 
-## Version 3.0 downloads
+## Version 3.0.1 downloads
 
-- [Driftlink_Personal_3.0_Android.apk](https://github.com/ved3185/GTA5-DriftLink/releases/download/v3.0/Driftlink_Personal_3.0_Android.apk)
-- [Driftlink_Personal_3.0_Relay.zip](https://github.com/ved3185/GTA5-DriftLink/releases/download/v3.0/Driftlink_Personal_3.0_Relay.zip)
-- [Driftlink_Personal_3.0_Windows.zip](https://github.com/ved3185/GTA5-DriftLink/releases/download/v3.0/Driftlink_Personal_3.0_Windows.zip)
-- [SHA256SUMS.txt](https://github.com/ved3185/GTA5-DriftLink/releases/download/v3.0/SHA256SUMS.txt)
+- [Driftlink_Personal_3.0.1_Windows.zip](https://github.com/ved3185/GTA5-DriftLink/releases/download/v3.0.1/Driftlink_Personal_3.0.1_Windows.zip)
+- [SHA256SUMS.txt](https://github.com/ved3185/GTA5-DriftLink/releases/download/v3.0.1/SHA256SUMS.txt)
+
+The Android client remains [version 3.0](https://github.com/ved3185/GTA5-DriftLink/releases/download/v3.0/Driftlink_Personal_3.0_Android.apk).
 
 [All versions](https://github.com/ved3185/GTA5-DriftLink/releases). Original deliverable, experimental; hardware checks remain separate.

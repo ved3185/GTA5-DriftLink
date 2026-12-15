@@ -3,20 +3,28 @@ setlocal
 cd /d "%~dp0"
 where py >nul 2>nul
 if not errorlevel 1 (
-  py -3 -m venv .venv
-) else (
-  python -m venv .venv
+  py -3 -c "import sys" >nul 2>nul
+  if not errorlevel 1 goto launcher
 )
-if errorlevel 1 goto failed
-set "VGAMEPAD_SKIP_VIGEMBUS_INSTALL=true"
-".venv\Scripts\python.exe" -m pip install vgamepad==0.2.0 qrcode==8.2 "cryptography>=44" websockets==16.0
-if errorlevel 1 goto failed
-echo.
-echo Setup finished. Run Start-Driftlink.cmd.
-pause
-exit /b 0
-:failed
-echo.
-echo Setup did not finish. Check that Python 3.11 or 3.12 is installed and read README.md.
+where python >nul 2>nul
+if not errorlevel 1 (
+  python -c "import sys" >nul 2>nul
+  if not errorlevel 1 goto pathpython
+)
+if exist ".venv\Scripts\python.exe" goto existing
+echo No Python found. Install 64-bit Python 3.12 with Tcl/Tk and pip.
+echo https://www.python.org/downloads/windows/
 pause
 exit /b 1
+:launcher
+py -3 bootstrap.py setup
+goto finish
+:pathpython
+python bootstrap.py setup
+goto finish
+:existing
+".venv\Scripts\python.exe" bootstrap.py setup
+:finish
+set "result=%errorlevel%"
+pause
+exit /b %result%

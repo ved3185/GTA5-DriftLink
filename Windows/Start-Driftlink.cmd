@@ -6,5 +6,5 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
-".venv\Scripts\python.exe" desktop.py
+".venv\Scripts\python.exe" bootstrap.py start
 if errorlevel 1 pause

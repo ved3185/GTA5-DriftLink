@@ -7,9 +7,16 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+except ImportError:
+    if __name__ != "__main__":
+        raise
+    print("Tkinter is unavailable. Switching to the browser dashboard.")
+    from bootstrap import start
+    raise SystemExit(start(force_browser=True))
 from urllib.request import ProxyHandler, Request, build_opener
 from companion import BUTTONS
 
@@ -43,7 +50,7 @@ class Desktop:
         self.connection_window = None
         self.rumble_hint = tk.StringVar(value="Connect a phone to test vibration")
         self.dll = None
-        root.title("Driftlink Personal 3.0")
+        root.title("Driftlink Personal 3.0.1")
         root.geometry("1070x680")
         root.minsize(900, 640)
         root.configure(bg=DARK)
@@ -71,7 +78,7 @@ class Desktop:
         ttk.Label(heading, text="DRIFT", font=("Segoe UI", 25, "bold"), padding=(0, 5)).pack(side="left")
         ttk.Label(heading, text="LINK", font=("Segoe UI", 25, "bold"), foreground=ACCENT,
                   padding=(0, 5)).pack(side="left")
-        ttk.Label(heading, text="3.0", foreground=MUTED).pack(side="left", padx=(9, 0))
+        ttk.Label(heading, text="3.0.1", foreground=MUTED).pack(side="left", padx=(9, 0))
         ttk.Label(heading, textvariable=self.status, style="Status.TLabel",
                   wraplength=480).pack(side="right")
         tk.Frame(body, bg="#347eff", height=2).pack(fill="x", pady=(0, 13))
@@ -457,7 +464,7 @@ class Desktop:
         if file:
             report = [line for line in self.logs if not line.startswith("Pairing code:")]
             try:
-                Path(file).write_text("\n".join(["Driftlink Personal 3.0", self.status.get(), *report]), encoding="utf-8")
+                Path(file).write_text("\n".join(["Driftlink Personal 3.0.1", self.status.get(), *report]), encoding="utf-8")
             except OSError as error:
                 messagebox.showerror("Driftlink", str(error))
 
@@ -488,6 +495,11 @@ class Desktop:
 
 
 if __name__ == "__main__":
-    window = tk.Tk()
+    try:
+        window = tk.Tk()
+    except tk.TclError as error:
+        print("Tkinter could not open a window:", error)
+        from bootstrap import start
+        raise SystemExit(start(force_browser=True))
     Desktop(window)
     window.mainloop()

@@ -54,6 +54,48 @@ function showLinks(urls) {
     connections.append(card);
   }
 }
+const vpnAddress = document.getElementById("vpnAddress");
+const copyVPN = document.getElementById("copyVPN");
+const relayStatus = document.getElementById("relayStatus");
+const relayDetails = document.getElementById("relayDetails");
+const relayInvitation = document.getElementById("relayInvitation");
+const relayQR = document.getElementById("relayQR");
+const copyRelay = document.getElementById("copyRelay");
+let vpnLink = "";
+let currentInvite = "";
+async function copyText(button, value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    const before = button.textContent;
+    button.textContent = "Copied";
+    setTimeout(() => { button.textContent = before; }, 1000);
+  } catch {
+    if (button === copyRelay) relayInvitation.select();
+    else vpnAddress.textContent = vpnLink;
+  }
+}
+copyVPN.onclick = () => void copyText(copyVPN, vpnLink);
+copyRelay.onclick = () => void copyText(copyRelay, relayInvitation.value);
+relayQR.onerror = () => { relayQR.hidden = true; };
+function showConnectionOptions(data) {
+  const vpn = data.tailscale_ip || "";
+  vpnLink = data.urls.find(url => {
+    try { return vpn && new URL(url).hostname === vpn; } catch { return false; }
+  }) || "";
+  vpnAddress.textContent = vpnLink || "Start Tailscale on both devices, then restart the receiver.";
+  copyVPN.hidden = !vpnLink;
+  relayStatus.textContent = data.relay_status || "Off";
+  const invite = data.relay_invite || "";
+  relayDetails.hidden = !invite;
+  if (currentInvite !== invite) {
+    currentInvite = invite;
+    relayInvitation.value = invite;
+    if (invite) {
+      relayQR.hidden = false;
+      relayQR.src = "/qr/relay";
+    } else relayQR.removeAttribute("src");
+  }
+}
 async function refresh() {
   try {
     const reply = await fetch("/status", {signal: AbortSignal.timeout(1500)});
@@ -67,6 +109,7 @@ async function refresh() {
     statusNode.textContent = `${data.demo ? "Preview" : (data.output === "wheel" ? "vJoy output" : "Xbox output")} · ${data.paired ? "Phone connected" : "Waiting for phone"}`;
     statusNode.classList.toggle("connected", data.paired);
     code.textContent = data.pin;
+    showConnectionOptions(data);
     rumbleButton.disabled = !data.paired;
     motorMeters.forEach(([meter, value], i) => {
       const motor = data.rumble?.[i] || 0;
@@ -86,6 +129,8 @@ async function refresh() {
     statusNode.textContent = "PC companion offline";
     statusNode.classList.remove("connected");
     rumbleButton.disabled = true;
+    code.textContent = "—";
+    showConnectionOptions({urls:[]});
   } finally {
     setTimeout(refresh, 120);
   }

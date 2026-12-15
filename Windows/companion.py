@@ -321,10 +321,17 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 import qrcode
                 from qrcode.image.svg import SvgPathFillImage
-                index = int(self.path.rsplit("/", 1)[1])
-                if index < 0:
-                    raise IndexError
-                image = qrcode.make(self.server.urls[index], image_factory=SvgPathFillImage)
+                selector = self.path.rsplit("/", 1)[1]
+                if selector == "relay":
+                    if not self.server.relay:
+                        raise IndexError
+                    invitation = self.server.relay.invite
+                else:
+                    index = int(selector)
+                    if index < 0:
+                        raise IndexError
+                    invitation = self.server.urls[index]
+                image = qrcode.make(invitation, image_factory=SvgPathFillImage)
                 data = BytesIO()
                 image.save(data)
                 self.send(200, data.getvalue(), "image/svg+xml")
@@ -488,7 +495,7 @@ def main():
         if args.bind in {"0.0.0.0", "127.0.0.1"}:
             dashboard = f"{scheme}://127.0.0.1:{server.server_port}/desktop"
             print(f"PC dashboard: {dashboard}", flush=True)
-            if not args.demo and not args.no_browser:
+            if not args.no_browser:
                 import webbrowser
                 threading.Thread(target=webbrowser.open, args=(dashboard,), daemon=True).start()
         print(f"Pairing code: {server.controller.pin}\nKeep this window open. Press Ctrl+C to stop.", flush=True)
