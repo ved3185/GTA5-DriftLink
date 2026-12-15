@@ -1,0 +1,267 @@
+"""Driftlink LAN receiver and Xbox 360 output."""
+import argparse
+import hmac
+import json
+import secrets
+import socket
+import ssl
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+BUTTONS = {
+    "up": 0x0001, "down": 0x0002, "left": 0x0004, "right": 0x0008,
+    "menu": 0x0010, "view": 0x0020, "ls": 0x0040, "rs": 0x0080,
+    "lb": 0x0100, "rb": 0x0200, "a": 0x1000, "b": 0x2000, "x": 0x4000, "y": 0x8000,
+}
+
+
+def axis(value, minimum):
+    if type(value) not in (int, float) or not minimum <= value <= 1:
+        raise ValueError("Axis outside its range")
+    return value
+
+
+def parse_frame(data):
+    values = tuple(axis(data[key], -1) for key in ("lx", "ly", "rx", "ry"))
+    triggers = tuple(axis(data[key], 0) for key in ("lt", "rt"))
+    buttons = data["buttons"]
+    if type(buttons) is not list or len(buttons) > len(BUTTONS):
+        raise ValueError("Invalid buttons")
+    return (*values, *triggers, sum(BUTTONS[key] for key in set(buttons)))
+
+
+NEUTRAL = (0, 0, 0, 0, 0, 0, 0)
+
+
+class Output:
+    def __init__(self, demo):
+        self.pad = None
+        self.last = NEUTRAL
+        if not demo:
+            import vgamepad
+            self.pad = vgamepad.VX360Gamepad()
+
+    def write(self, frame):
+        if self.pad:
+            lx, ly, rx, ry, lt, rt, buttons = frame
+            report = self.pad.report
+            report.wButtons = buttons
+            for name, value in zip(("sThumbLX", "sThumbLY", "sThumbRX", "sThumbRY"),
+                                   (lx, ly, rx, ry)):
+                setattr(report, name, round(value * (32768 if value < 0 else 32767)))
+            report.bLeftTrigger = round(lt * 255)
+            report.bRightTrigger = round(rt * 255)
+            self.pad.update()
+        self.last = frame
+
+
+class Controller:
+    def __init__(self, output):
+        self.output = output
+        self.pin = f"{secrets.randbelow(100000000):08d}"
+        self.token = ""
+        self.last_seen = 0
+        self.next_pair = 0
+        self.lock = threading.Lock()
+
+    def post(self, route, data, token):
+        with self.lock:
+            now = time.monotonic()
+            if route == "/pair":
+                if now < self.next_pair:
+                    return 429, {}
+                self.next_pair = now + 0.75
+                pin = data.get("pin")
+                if not isinstance(pin, str) or not pin.isascii() or not hmac.compare_digest(self.pin, pin):
+                    return 403, {}
+                self.output.write(NEUTRAL)
+                self.token = secrets.token_urlsafe(32)
+                self.last_seen = now
+                return 200, {"token": self.token}
+            if not self.token or not token.isascii() or not hmac.compare_digest(self.token, token):
+                return 401, {}
+            if route == "/release":
+                self.output.write(NEUTRAL)
+                self.token = ""
+                return 200, {}
+            frame = parse_frame(data)
+            self.output.write(frame)
+            self.last_seen = now
+            return 200, {}
+
+    def watchdog(self, stop):
+        while not stop.wait(0.05):
+            with self.lock:
+                if self.token and time.monotonic() - self.last_seen > 0.40:
+                    self.output.write(NEUTRAL)
+                    self.token = ""
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(3)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return connection, address
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+              "/desk.js": ("desk.js", "text/javascript"),
+              "/style.css": ("style.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
+
+    def log_message(self, *_):
+        pass
+
+    def send(self, status, body, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        local = (self.client_address[0] == "127.0.0.1" and
+                 self.headers.get("Host") in {f"127.0.0.1:{self.server.server_port}",
+                                              f"localhost:{self.server.server_port}"})
+        if local and self.path == "/desktop":
+            self.send(200, (ROOT / "web" / "desktop.html").read_bytes(), "text/html; charset=utf-8")
+            return
+        if local and self.path.startswith("/qr/"):
+            from io import BytesIO
+            try:
+                import qrcode
+                from qrcode.image.svg import SvgPathFillImage
+                index = int(self.path.rsplit("/", 1)[1])
+                if index < 0:
+                    raise IndexError
+                image = qrcode.make(self.server.urls[index], image_factory=SvgPathFillImage)
+                data = BytesIO()
+                image.save(data)
+                self.send(200, data.getvalue(), "image/svg+xml")
+            except (ImportError, IndexError, ValueError):
+                self.send(404, b"", "text/plain")
+            return
+        if local and self.path == "/status":
+            with self.server.controller.lock:
+                controller = self.server.controller
+                payload = {"frame": controller.output.last, "paired": bool(controller.token),
+                           "pin": controller.pin, "urls": self.server.urls,
+                           "demo": controller.output.pad is None}
+            self.send(200, json.dumps(payload).encode(), "application/json")
+            return
+        if self.path not in self.assets:
+            self.send(404, b"", "text/plain")
+            return
+        name, content_type = self.assets[self.path]
+        self.send(200, (ROOT / "web" / name).read_bytes(), content_type + "; charset=utf-8")
+
+    def do_POST(self):
+        if self.path not in ("/pair", "/input", "/release"):
+            self.send(404, b"{}", "application/json")
+            return
+        scheme = "https" if self.server.secure else "http"
+        if self.headers.get("Origin") != f"{scheme}://{self.headers.get('Host')}":
+            self.close_connection = True
+            self.send(403, b"{}", "application/json")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 2048 or self.headers.get_content_type() != "application/json":
+                self.close_connection = True
+                raise ValueError("Invalid body")
+            data = json.loads(self.rfile.read(length))
+            if type(data) is not dict:
+                raise ValueError("Invalid message")
+            status, payload = self.server.controller.post(self.path, data, self.headers.get("X-Session", ""))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            status, payload = 400, {}
+        self.send(status, json.dumps(payload).encode(), "application/json")
+
+
+def addresses():
+    found = set()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+            found.add(probe.getsockname()[0])
+        except OSError:
+            pass
+    try:
+        found.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    return sorted(ip for ip in found if not ip.startswith("127."))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", default=8765, type=int)
+    parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--demo", action="store_true", help="Run without the Windows controller driver")
+    parser.add_argument("--cert", type=Path)
+    parser.add_argument("--key", type=Path)
+    args = parser.parse_args()
+    if bool(args.cert) != bool(args.key):
+        parser.error("Provide both --cert and --key.")
+    with Server((args.bind, args.port), Handler) as server:
+        if args.cert:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(args.cert, args.key)
+            # Wrap accepted connections so an idle TLS client cannot stall the listener.
+            get_request = server.get_request
+
+            def secure_request():
+                connection, address = get_request()
+                try:
+                    return context.wrap_socket(connection, server_side=True,
+                                               do_handshake_on_connect=False), address
+                except Exception:
+                    connection.close()
+                    raise
+
+            server.get_request = secure_request
+        server.secure = bool(args.cert)
+        try:
+            server.controller = Controller(Output(args.demo))
+        except Exception as error:
+            parser.exit(1, f"Could not open the virtual Xbox controller: {error}\nSee README.md for driver setup.\n")
+        scheme = "https" if server.secure else "http"
+        ips = addresses() if args.bind == "0.0.0.0" else [args.bind]
+        print("\nDriftlink | " + ("Preview mode" if args.demo else "Virtual Xbox controller ready"), flush=True)
+        server.urls = [f"{scheme}://{ip}:{server.server_port}" for ip in ips]
+        for url in server.urls:
+            print(f"Open on your phone: {url}", flush=True)
+        if args.bind in {"0.0.0.0", "127.0.0.1"}:
+            dashboard = f"{scheme}://127.0.0.1:{server.server_port}/desktop"
+            print(f"PC dashboard: {dashboard}", flush=True)
+            if not args.demo:
+                import webbrowser
+                threading.Thread(target=webbrowser.open, args=(dashboard,), daemon=True).start()
+        print(f"Pairing code: {server.controller.pin}\nKeep this window open. Press Ctrl+C to stop.", flush=True)
+        stop = threading.Event()
+        worker = threading.Thread(target=server.controller.watchdog, args=(stop,), daemon=True)
+        worker.start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            worker.join()
+            with server.controller.lock:
+                server.controller.token = ""
+                server.controller.output.write(NEUTRAL)
+
+
+if __name__ == "__main__":
+    main()

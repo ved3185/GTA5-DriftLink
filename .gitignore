@@ -1,0 +1,29 @@
+# Local environments and build outputs
+.venv/
+.venv-backup-*/
+__pycache__/
+*.py[cod]
+.gradle/
+build/
+dist/
+platform-tools/
+sdk-download/
+# Private signing, certificates and credentials
+*.p12
+*.jks
+*.keystore
+*.key
+*.pem
+*signing-password*
+*signing_pass*
+.env
+.env.*
+!.env.example
+*PRIVATE*Signing*
+*.idsig
+Driftlink-VPN-Report.txt
+# Local IDE and operating-system metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

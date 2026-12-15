@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10151d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<title>Driftlink Controller</title>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand"><img src="/icon.svg" alt=""><strong>Driftlink</strong></div>
+  <span id="status" role="status">Ready to pair</span>
+  <nav aria-label="Controller layout">
+    <button id="gamepad" aria-pressed="true">Gamepad</button>
+    <button id="drive" aria-pressed="false">Drive</button>
+    <button id="settings">Settings</button>
+  </nav>
+</header>
+<main>
+  <section id="controls" aria-label="Controller"></section>
+</main>
+<dialog id="setup">
+  <form id="pairing">
+    <h1>Pair with your PC</h1>
+    <p>Enter the eight-digit code shown in your Driftlink window.</p>
+    <label for="pin">Pairing code</label>
+    <input id="pin" type="text" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" required autocomplete="off">
+    <p id="pairError" role="alert"></p>
+    <div class="actions"><button type="submit">Connect</button><button type="button" id="preview">Preview controls</button></div>
+  </form>
+</dialog>
+<dialog id="tuning">
+  <form method="dialog">
+    <h1>Controller settings</h1>
+    <label>Profile <select id="profile"><option value="street">Street</option><option value="sim">Simulator</option><option value="custom">Custom</option></select></label>
+    <label>Lock-to-lock angle <output id="rangeValue"></output><input id="range" type="range" min="30" max="900" step="5"></label>
+    <label>Steering speed <select id="speed"><option value="1.5">Slow</option><option value="4">Normal</option><option value="12">Fast</option></select></label>
+    <label>Steering curve <select id="curve"><option value="0.7">Responsive</option><option value="1">Linear</option><option value="1.6">Precise</option></select></label>
+    <label>Center dead zone <input id="dead" type="range" min="0" max="20" step="1"></label>
+    <label class="check"><input id="invert" type="checkbox"> Reverse tilt direction</label>
+    <label class="check"><input id="haptics" type="checkbox"> Haptic feedback where supported</label>
+    <label>Handbrake mapping <select id="handbrake"></select></label>
+    <label>Clutch mapping <select id="clutch"></select></label>
+    <label>Shift down mapping <select id="shiftDown"></select></label>
+    <label>Shift up mapping <select id="shiftUp"></select></label>
+    <div class="actions"><button type="button" id="exportProfile">Export profile</button><button type="button" id="importProfile">Import profile</button>
+    <input type="file" id="profileFile" accept=".json,application/json" hidden></div>
+    <p id="profileMessage" role="status"></p>
+    <div class="actions"><button value="close">Done</button><button type="button" id="fullscreen">Fullscreen</button><button type="button" id="disconnect">Pair again</button></div>
+  </form>
+</dialog>
+</body>
+</html>
