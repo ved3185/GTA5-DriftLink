@@ -21,6 +21,23 @@ const indicators = axisNames.map((name, index) => {
   axes.append(row);
   return {meter, value};
 });
+const rumbleButton = document.getElementById("testRumble");
+const testStatus = document.getElementById("testStatus");
+const motorMeters = [
+  [document.getElementById("deepMotor"), document.getElementById("deepValue")],
+  [document.getElementById("lightMotor"), document.getElementById("lightValue")]
+];
+rumbleButton.onclick = async () => {
+  rumbleButton.disabled = true;
+  testStatus.textContent = "Sending…";
+  try {
+    const response = await fetch("/rumble-test", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"});
+    if (!response.ok) throw new Error();
+    testStatus.textContent = "Test sent to phone.";
+  } catch {
+    testStatus.textContent = "Connect the phone and try again.";
+  }
+};
 let previous = "";
 function showLinks(urls) {
   connections.replaceChildren();
@@ -50,6 +67,15 @@ async function refresh() {
     statusNode.textContent = `${data.demo ? "Preview" : (data.output === "wheel" ? "vJoy output" : "Xbox output")} · ${data.paired ? "Phone connected" : "Waiting for phone"}`;
     statusNode.classList.toggle("connected", data.paired);
     code.textContent = data.pin;
+    rumbleButton.disabled = !data.paired;
+    motorMeters.forEach(([meter, value], i) => {
+      const motor = data.rumble?.[i] || 0;
+      meter.value = motor;
+      value.textContent = Math.round(motor*100/255)+"%";
+    });
+    if (!data.paired) testStatus.textContent = "Connect a phone to test vibration.";
+    else if (testStatus.textContent === "Connect a phone to test vibration.")
+      testStatus.textContent = data.rumble_available ? "Xbox game vibration ready." : "Phone vibration test available.";
     indicators.forEach(({meter, value}, index) => {
       meter.value = data.frame[index];
       value.textContent = data.frame[index].toFixed(2);
@@ -59,6 +85,7 @@ async function refresh() {
   } catch {
     statusNode.textContent = "PC companion offline";
     statusNode.classList.remove("connected");
+    rumbleButton.disabled = true;
   } finally {
     setTimeout(refresh, 120);
   }

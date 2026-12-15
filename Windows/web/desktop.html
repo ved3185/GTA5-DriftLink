@@ -2,9 +2,14 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Driftlink PC Dashboard</title><link rel="stylesheet" href="/style.css">
 <script src="/desk.js" defer></script></head>
-<body><header><div class="brand"><img src="/icon.svg" alt=""><strong>Driftlink PC</strong></div><span id="status" role="status">Starting</span></header>
+<body><header><div class="brand"><img src="/icon.svg" alt=""><strong>DRIFT<span>LINK</span> PC</strong></div><span id="status" role="status">Starting</span></header>
 <main class="dashboard">
 <section><h1>Connect your phone</h1><p>Join the same Wi-Fi network and scan a code or open its address.</p>
 <div id="connections"></div><p>Pairing code <strong id="code">—</strong></p></section>
 <section><h1>Controller input</h1><div id="axes"></div><p id="buttons"></p></section>
+<section class="rumble-controls"><h1>Vibration</h1>
+ <div class="motor"><label for="deepMotor">Deep vibration</label><meter id="deepMotor" min="0" max="255" value="0"></meter><output id="deepValue">0%</output></div>
+ <div class="motor"><label for="lightMotor">Light vibration</label><meter id="lightMotor" min="0" max="255" value="0"></meter><output id="lightValue">0%</output></div>
+ <button id="testRumble" disabled>Test phone rumble</button><p class="caption" id="testStatus" role="status">Connect a phone to test vibration.</p>
+</section>
 </main></body></html>

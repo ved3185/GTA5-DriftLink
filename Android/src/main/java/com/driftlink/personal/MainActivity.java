@@ -8,6 +8,8 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.webkit.JavascriptInterface;
@@ -54,6 +56,12 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private final ExecutorService inputSender = Executors.newSingleThreadExecutor();
     private volatile InputChannel inputChannel;
     private WebView web;
+    private Vibrator vibrator;
+    private final Handler hapticHandler = new Handler(Looper.getMainLooper());
+    private int motorAmplitude;
+    private boolean motorPulsed;
+    private long motorIssuedAt;
+    private final Runnable motorTimeout = this::stopGameRumble;
     private SensorManager sensors;
     private Sensor steeringSensor;
     private boolean motionRequested;
@@ -68,12 +76,13 @@ public final class MainActivity extends Activity implements SensorEventListener 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
         sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
         steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         if (steeringSensor == null) steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
         if (steeringSensor == null) steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         web = new WebView(this);
-        web.setBackgroundColor(Color.rgb(12, 16, 23));
+        web.setBackgroundColor(Color.rgb(4, 9, 25));
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
@@ -132,6 +141,8 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     @Override protected void onPause() {
         foreground = false;
+        stopGameRumble();
+        if (hasVibration()) vibrator.cancel();
         updateSensor();
         reply("window.driftlinkPause?.()");
         super.onPause();
@@ -139,6 +150,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
 
     @Override protected void onDestroy() {
         sensors.unregisterListener(this);
+        stopGameRumble();
         closeInput();
         inputSender.shutdownNow();
         requests.shutdown();
@@ -195,6 +207,63 @@ public final class MainActivity extends Activity implements SensorEventListener 
         reply("window.driftlinkAngle?.(" + Math.toDegrees(Math.atan2(-x, y)) + ")");
     }
 
+    private boolean hasVibration() {
+        return vibrator != null && vibrator.hasVibrator();
+    }
+
+    private void stopGameRumble() {
+        hapticHandler.removeCallbacks(motorTimeout);
+        if (motorAmplitude > 0 && hasVibration()) vibrator.cancel();
+        motorAmplitude = 0;
+        motorPulsed = false;
+        motorIssuedAt = 0;
+    }
+
+    private void mixGameRumble(int large, int small, int strength) {
+        if (!foreground || !hasVibration()) {
+            stopGameRumble();
+            return;
+        }
+        large = Math.max(0, Math.min(255, large));
+        small = Math.max(0, Math.min(255, small));
+        strength = Math.max(0, Math.min(100, strength));
+        int amplitude = (int) Math.round(Math.min(255,
+            Math.max(large, small * .72) + Math.min(large, small) * .15) * strength / 100.0);
+        if (amplitude == 0) {
+            stopGameRumble();
+            return;
+        }
+
+        // Android phones usually expose one actuator. Mix the heavy and light
+        // controller motors, using shorter repeating pulses for the light motor.
+        // The timeout guarantees that an interrupted game signal cannot buzz forever.
+        boolean pulsed = small > large + 35;
+        amplitude = Math.max(1, Math.min(255, ((amplitude + 4) / 8) * 8));
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (amplitude != motorAmplitude || pulsed != motorPulsed || now - motorIssuedAt >= 180) {
+            try {
+                if (vibrator.hasAmplitudeControl()) {
+                    long[] times = pulsed ? new long[] {45, 15, 45, 15, 45, 15, 45, 15} : new long[] {240};
+                    int[] amplitudes = pulsed ? new int[] {amplitude, 0, amplitude, 0, amplitude, 0, amplitude, 0}
+                                             : new int[] {amplitude};
+                    vibrator.vibrate(VibrationEffect.createWaveform(times, amplitudes, -1));
+                } else {
+                    int on = Math.max(5, Math.round(60 * amplitude / 255f));
+                    long off = 61 - on;
+                    vibrator.vibrate(VibrationEffect.createWaveform(new long[] {0, on, off, on, off, on, off, on}, -1));
+                }
+                motorAmplitude = amplitude;
+                motorPulsed = pulsed;
+                motorIssuedAt = now;
+            } catch (RuntimeException unavailable) {
+                stopGameRumble();
+                return;
+            }
+        }
+        hapticHandler.removeCallbacks(motorTimeout);
+        hapticHandler.postDelayed(motorTimeout, 250);
+    }
+
     private void closeInput() {
         InputChannel channel = inputChannel;
         inputChannel = null;
@@ -249,6 +318,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         private void receive() {
             byte[] bytes = new byte[256];
             long lastUpdate = 0;
+            long lastRumbleRevision = -1;
             while (!socket.isClosed()) {
                 try {
                     DatagramPacket packet = new DatagramPacket(bytes, bytes.length);
@@ -256,9 +326,21 @@ public final class MainActivity extends Activity implements SensorEventListener 
                     JSONObject json = new JSONObject(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8));
                     long sequence = json.optLong("ack", -1);
                     long now = android.os.SystemClock.elapsedRealtime();
-                    if (sequence >= 0 && now - lastUpdate >= 35) {
+                    JSONArray motors = json.optJSONArray("rumble");
+                    long revision = motors == null ? -1 : motors.optLong(2, -1);
+                    String vibration = "null";
+                    if (motors != null && motors.length() == 3 && revision >= 0 && revision < (1L << 53)) {
+                        int large = motors.optInt(0, -1);
+                        int small = motors.optInt(1, -1);
+                        if (large >= 0 && large <= 255 && small >= 0 && small <= 255) {
+                            vibration = "[" + large + "," + small + "," + revision + "]";
+                        }
+                    }
+                    if (sequence >= 0 && sequence < (1L << 53) &&
+                            (now - lastUpdate >= 35 || revision != lastRumbleRevision)) {
                         lastUpdate = now;
-                        reply("window.driftlinkAck?.(" + generation + "," + sequence + ")");
+                        lastRumbleRevision = revision;
+                        reply("window.driftlinkAck?.(" + generation + "," + sequence + "," + vibration + ")");
                     }
                 } catch (SocketTimeoutException ignored) {
                 } catch (org.json.JSONException ignored) {
@@ -286,10 +368,32 @@ public final class MainActivity extends Activity implements SensorEventListener 
         }
 
         @JavascriptInterface public void buzz(int duration) {
-            Vibrator vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
-            if (vibrator != null && vibrator.hasVibrator())
-                vibrator.vibrate(VibrationEffect.createOneShot(Math.max(1, Math.min(120, duration)),
-                                                               VibrationEffect.DEFAULT_AMPLITUDE));
+            runOnUiThread(() -> {
+                if (foreground && hasVibration() && motorAmplitude == 0) {
+                    int amplitude = vibrator.hasAmplitudeControl() ? 65 : VibrationEffect.DEFAULT_AMPLITUDE;
+                    vibrator.vibrate(VibrationEffect.createOneShot(Math.max(1, Math.min(120, duration)),
+                                                                   amplitude));
+                }
+            });
+        }
+
+        @JavascriptInterface public void gameRumble(int large, int small, int strength) {
+            runOnUiThread(() -> mixGameRumble(large, small, strength));
+        }
+
+        @JavascriptInterface public boolean vibrationAvailable() { return hasVibration(); }
+
+        @JavascriptInterface public void testVibration(int strength) {
+            runOnUiThread(() -> {
+                if (!foreground || !hasVibration() || motorAmplitude != 0 || strength <= 0) return;
+                int amplitude = Math.max(1, Math.min(255, strength * 255 / 100));
+                if (vibrator.hasAmplitudeControl()) {
+                    vibrator.vibrate(VibrationEffect.createWaveform(new long[] {95, 45, 150},
+                        new int[] {amplitude / 2, 0, amplitude}, -1));
+                } else {
+                    vibrator.vibrate(VibrationEffect.createWaveform(new long[] {0, 65, 40, 95}, -1));
+                }
+            });
         }
 
         @JavascriptInterface public void immersive() {

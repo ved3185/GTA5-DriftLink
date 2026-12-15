@@ -21,7 +21,7 @@ const statusText = byId("status");
 const setup = byId("setup");
 const tuning = byId("tuning");
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-const defaults = {range: 180, speed: 4, curve: 1, dead: 4, stickDead: 5, invert: false, haptics: true,
+const defaults = {range: 180, speed: 4, curve: 1, dead: 4, stickDead: 5, invert: false, haptics: true, gameVibration: true, rumblePower: 75,
   throttle: "rt", brake: "lt", camera: "view", handbrake: "rb", clutch: "lb", shiftDown: "x", shiftUp: "b"};
 const labels = {up: "Up", down: "Down", left: "Left", right: "Right", menu: "Menu", view: "View",
   ls: "L3", rs: "R3", lb: "LB", rb: "RB", a: "A", b: "B", x: "X", y: "Y"};
@@ -29,7 +29,7 @@ const mappings = {...labels, lt: "LT", rt: "RT"};
 const profiles = Object.assign(Object.create(null), {street: {...defaults}, sim: {...defaults, range: 900, curve: 1.6, speed: 1.5},
   custom: {...defaults}});
 const builtIn = new Set(Object.keys(profiles));
-const limits = {range: [30, 900], speed: [1.5, 12], curve: [0.7, 1.6], dead: [0, 20], stickDead: [0, 20]};
+const limits = {range: [30, 900], speed: [1.5, 12], curve: [0.7, 1.6], dead: [0, 20], stickDead: [0, 20], rumblePower: [0, 100]};
 let selectedProfile = "street";
 
 function readProfile(data) {
@@ -72,6 +72,12 @@ let lastDiagram = null;
 let diagramSentAt = 0;
 let displayAt = 0;
 let connectionLabel = "";
+let lastRumbleRevision = -1;
+let rumbleValues = [0, 0, 0];
+let rumbleSupported = false;
+let nativeMotorKey = "";
+let nativeMotorAt = 0;
+const rumbleIndicator = byId("rumbleIndicator");
 const sentFrames = new Map();
 let wakeLock;
 let tilt = false;
@@ -92,10 +98,41 @@ function element(tag, text, className) {
   return node;
 }
 
-function buzz() {
+function buzz(duration = 16) {
   if (!settings.haptics) return;
-  if (android) android.buzz(16);
-  else navigator.vibrate?.(16);
+  if (android) android.buzz(duration);
+  else navigator.vibrate?.(duration);
+}
+
+function stopGameRumble() {
+  if (nativeMotorKey) android?.gameRumble?.(0, 0, 0);
+  nativeMotorKey = "";
+  nativeMotorAt = 0;
+  rumbleIndicator.hidden = true;
+  controls.classList.remove("rumbling");
+}
+
+function acceptRumble(motors) {
+  if (!Array.isArray(motors) || motors.length !== 3 ||
+      !Number.isSafeInteger(motors[2]) || motors[2] < lastRumbleRevision ||
+      motors.slice(0, 2).some(value => !Number.isInteger(value) || value < 0 || value > 255)) return;
+  lastRumbleRevision = motors[2];
+  rumbleValues = motors;
+  if (!settings.gameVibration || !settings.rumblePower || suspended || (!motors[0] && !motors[1])) {
+    stopGameRumble();
+    return;
+  }
+  rumbleIndicator.hidden = false;
+  controls.classList.add("rumbling");
+  // Refresh the finite native vibration envelope even when the motor levels
+  // have not changed. No vibration can continue after acknowledgements stop.
+  const key = motors[0] + ":" + motors[1] + ":" + settings.rumblePower;
+  const now = performance.now();
+  if (key !== nativeMotorKey || now - nativeMotorAt >= 65) {
+    android?.gameRumble?.(motors[0], motors[1], settings.rumblePower);
+    nativeMotorKey = key;
+    nativeMotorAt = now;
+  }
 }
 
 function capture(node, start, move, end) {
@@ -129,7 +166,7 @@ function button(label, key, haptic = false) {
   node.dataset.input = key;
   capture(node, (_, entry) => {
     entry.key = key;
-    if (haptic) buzz();
+    buzz(haptic ? 16 : 8);
   }, null, (entry, released) => {
     if (released && performance.now() - entry.start < 95) taps.set(key, entry.start + 95);
   });
@@ -176,6 +213,7 @@ function pedal(label, key, channel = "") {
   }
   capture(node, (event, entry) => {
     Object.assign(entry, {trigger: key, channel, power: 1, y0: event.clientY});
+    buzz(8);
     paint(1);
   }, (event, entry) => {
     entry.power = clamp(1 - (event.clientY - entry.y0) / 42, 0, 1);
@@ -554,6 +592,9 @@ async function keepAwake() {
 function release(message) {
   const session = token;
   token = "";
+  stopGameRumble();
+  lastRumbleRevision = -1;
+  rumbleSupported = false;
   generation++;
   pending = null;
   udp = false;
@@ -568,6 +609,7 @@ function release(message) {
 function suspend() {
   if (suspended) return;
   suspended = true;
+  stopGameRumble();
   clearInputs();
   wakeLock?.release().catch(() => {});
   if (!token) return;
@@ -607,13 +649,14 @@ function contact(transport, started) {
   }
 }
 
-window.driftlinkAck = (channelGeneration, ack) => {
+window.driftlinkAck = (channelGeneration, ack, motors) => {
   if (!token || !udp || channelGeneration !== generation || suspended) return;
   const started = sentFrames.get(ack);
   if (started === undefined) return;
   lastUdpAck = performance.now();
   for (const key of sentFrames.keys()) if (key <= ack) sentFrames.delete(key);
   contact("UDP", started);
+  acceptRumble(motors);
 };
 
 function currentFrame(now) {
@@ -653,7 +696,10 @@ async function pumpInput() {
   }
   // HTTP is retained as a fallback, including browsers and HTTPS connections.
   // Never queue old input frames behind a stalled HTTP request.
-  if (now - lastContact > 450) status("Reconnecting…");
+  if (now - lastContact > 450) {
+    status("Reconnecting…");
+    if (!rumbleIndicator.hidden) stopGameRumble();
+  }
   if (pending || now < retryAt) return;
   pending = {generation: activeGeneration};
   const inFlight = pending;
@@ -664,7 +710,13 @@ async function pumpInput() {
       // A recent UDP acknowledgement means a newer session is still working.
       if (!lastUdpAck || performance.now() - lastUdpAck > 350) release("Session expired · Connect again");
     } else if (response.ok) {
-      if (!lastUdpAck || performance.now() - lastUdpAck >= 350) contact("HTTP", now);
+      if (!lastUdpAck || performance.now() - lastUdpAck >= 350) {
+        contact("HTTP", now);
+        // In fallback mode, HTTP replies carry exactly the same rumble feedback.
+        const payload = await response.json();
+        if (session === token && activeGeneration === generation && !suspended)
+          acceptRumble(payload.rumble);
+      }
     } else {
       retryAt = performance.now() + 100;
     }
@@ -699,6 +751,9 @@ byId("pairing").onsubmit = async event => {
     }
     const paired = await response.json();
     token = paired.token;
+    lastRumbleRevision = -1;
+    rumbleValues = [0, 0, 0];
+    rumbleSupported = Boolean(paired.rumble_available);
     generation++;
     sequence = 0;
     pending = null;
@@ -777,7 +832,7 @@ byId("resetLayout").onclick = () => {
 window.addEventListener("resize", () => {
   if (!arranging && !touches.size) applyPositions();
 });
-byId("settings").onclick = () => { clearInputs(); tuning.showModal(); };
+byId("settings").onclick = () => { clearInputs(); showSettings(); tuning.showModal(); };
 byId("disconnect").onclick = () => { release("Ready to pair"); tuning.close(); setup.showModal(); };
 byId("fullscreen").onclick = async event => {
   if (android) { android.immersive(); return; }
@@ -850,6 +905,13 @@ function showSettings() {
     else field.value = settings[key];
   }
   byId("rangeValue").value = `${settings.range}°`;
+  byId("rumbleValue").value = `${settings.rumblePower}%`;
+  byId("vibrationInfo").textContent = android?.vibrationAvailable?.() === false
+    ? "Your device does not have a vibrator."
+    : !android?.gameRumble ? "Game vibration is available in the installed Android app."
+    : token && rumbleSupported ? "Game vibration ready."
+    : "Game vibration requires Xbox output. Test the phone here.";
+  if (!settings.gameVibration || !settings.rumblePower) stopGameRumble();
 }
 
 for (const [key, initial] of Object.entries(defaults)) {
@@ -861,9 +923,22 @@ for (const [key, initial] of Object.entries(defaults)) {
     settings[key] = typeof initial === "boolean" ? field.checked :
       typeof initial === "number" ? Number(field.value) : field.value;
     byId("rangeValue").value = `${settings.range}°`;
+    byId("rumbleValue").value = `${settings.rumblePower}%`;
+    if (key === "gameVibration" || key === "rumblePower") {
+      if (!settings.gameVibration || !settings.rumblePower) stopGameRumble();
+      else if (token && performance.now() - lastContact < 250) acceptRumble(rumbleValues);
+    }
     saveProfiles();
   });
 }
+byId("testVibration").onclick = () => {
+  if (settings.rumblePower <= 0) {
+    byId("vibrationInfo").textContent = "Increase vibration strength to test.";
+    return;
+  }
+  if (android?.testVibration) android.testVibration(settings.rumblePower);
+  else navigator.vibrate?.([90, 45, 150]);
+};
 byId("profile").onchange = event => {
   selectedProfile = event.target.value;
   settings = profiles[selectedProfile];

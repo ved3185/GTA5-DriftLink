@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0c1017">
+<meta name="theme-color" content="#05091a">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="icon" href="/icon.svg">
 <link rel="apple-touch-icon" href="/icon.svg">
@@ -13,8 +13,8 @@
 </head>
 <body>
 <header class="app-header">
-  <div class="brand"><img src="/icon.svg" alt=""><strong>Driftlink</strong></div>
-  <div class="connection"><span id="status" role="status">Ready to pair</span><output id="networkDelay" hidden aria-label="Round-trip latency"></output></div>
+  <div class="brand"><img src="/icon.svg" alt=""><strong>DRIFT<span>LINK</span></strong></div>
+  <div class="connection"><span id="status" role="status">Ready to pair</span><output id="networkDelay" hidden aria-label="Round-trip latency"></output><span id="rumbleIndicator" class="rumble-indicator" hidden aria-label="Vibration active">VIB</span></div>
   <div class="utilities">
     <button id="connect" hidden>Connect</button>
     <button id="settings">Settings</button>
@@ -62,7 +62,14 @@
     <label>Steering dead zone <input id="dead" type="range" min="0" max="20" step="1"></label>
     <label>Thumbstick dead zone <input id="stickDead" type="range" min="0" max="20" step="1"></label>
     <label class="check"><input id="invert" type="checkbox"> Reverse tilt direction</label>
-    <label class="check"><input id="haptics" type="checkbox"> Haptic feedback where supported</label>
+    <fieldset class="haptic-settings">
+      <legend>Vibration</legend>
+      <label class="check"><input id="haptics" type="checkbox"> Touch feedback</label>
+      <label class="check"><input id="gameVibration" type="checkbox"> Game vibration (Xbox output)</label>
+      <label>Vibration strength <output id="rumbleValue">75%</output><input id="rumblePower" type="range" min="0" max="100" step="5"></label>
+      <button id="testVibration" type="button">Test phone vibration</button>
+      <p id="vibrationInfo" class="caption" role="status"></p>
+    </fieldset>
     <label>Throttle mapping <select id="throttle"></select></label>
     <label>Brake mapping <select id="brake"></select></label>
     <label>Camera mapping <select id="camera"></select></label>

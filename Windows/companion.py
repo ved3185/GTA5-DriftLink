@@ -48,12 +48,34 @@ class Output:
         self.wheel = None
         self.pedals = (0, 0)
         self.last = NEUTRAL
+        self.motor_lock = threading.Lock()
+        self.motors = (0, 0)
+        self.rumble_available = False
         if not demo and mode == "wheel":
             self.wheel = Wheel(device, library)
             self.write(NEUTRAL)
         elif not demo:
             import vgamepad
             self.pad = vgamepad.VX360Gamepad()
+            try:
+                self.pad.register_notification(callback_function=self._notification)
+                self.rumble_available = True
+            except Exception as error:
+                print(f"Xbox rumble unavailable: {error}", flush=True)
+
+    def _notification(self, client, target, large_motor, small_motor, led, user_data):
+        # ViGEm invokes this on its own thread. Never acquire the input lock here.
+        with self.motor_lock:
+            self.motors = (max(0, min(255, int(large_motor))),
+                           max(0, min(255, int(small_motor))))
+
+    def read_motors(self):
+        with self.motor_lock:
+            return self.motors
+
+    def reset_motors(self):
+        with self.motor_lock:
+            self.motors = (0, 0)
 
     def write(self, frame, pedals=(0, 0)):
         if self.wheel:
@@ -74,7 +96,14 @@ class Output:
     def close(self):
         if self.wheel:
             self.wheel.close()
+        if self.pad and self.rumble_available:
+            try:
+                self.pad.unregister_notification()
+            except Exception:
+                pass
         self.pad = None
+        self.rumble_available = False
+        self.reset_motors()
 
 
 class Controller:
@@ -93,7 +122,27 @@ class Controller:
         self.round_trip = 0
         self.error = ""
         self.diagram = []
+        self.rumble_values = (0, 0)
+        self.rumble_revision = 0
+        self.rumble_test_until = 0.0
         self.lock = threading.Lock()
+
+    def feedback(self, now):
+        """Build the motor snapshot while holding the controller lock."""
+        motors = self.output.read_motors() if self.active else (0, 0)
+        if self.active and now < self.rumble_test_until:
+            motors = (205, 105)
+        if motors != self.rumble_values:
+            self.rumble_values = motors
+            self.rumble_revision += 1
+        return [*motors, self.rumble_revision]
+
+    def test_rumble(self):
+        with self.lock:
+            if not self.active or not self.token:
+                return 409, {"error": "Connect the phone first"}
+            self.rumble_test_until = time.monotonic() + 0.55
+            return 200, {"ok": True}
 
     def post(self, route, data, token, transport="HTTP"):
         with self.lock:
@@ -108,6 +157,8 @@ class Controller:
                 self.output.write(NEUTRAL)
                 self.error = ""
                 self.diagram = []
+                self.output.reset_motors()
+                self.rumble_test_until = 0
                 self.name = str(data.get("name", "Phone"))[:48]
                 self.token = secrets.token_urlsafe(32)
                 self.last_seen = now
@@ -115,7 +166,8 @@ class Controller:
                 self.transport = ""
                 self.active = True
                 return 200, {"token": self.token, "output": self.output.mode,
-                             "udp_port": self.udp_port}
+                             "udp_port": self.udp_port, "rumble_available": self.output.rumble_available,
+                             "rumble": self.feedback(now)}
             if (not self.token or not isinstance(token, str) or not token.isascii()
                     or not hmac.compare_digest(self.token, token)):
                 return 401, {}
@@ -123,23 +175,27 @@ class Controller:
                 self.output.write(NEUTRAL)
                 self.active = False
                 self.token = ""
-                return 200, {}
+                self.rumble_test_until = 0
+                self.output.reset_motors()
+                return 200, {"rumble": self.feedback(now)}
 
             sequence = data.get("seq")
             if sequence is not None:
                 if type(sequence) is not int or not 0 <= sequence < 2**53:
                     raise ValueError("Invalid sequence")
                 if sequence < self.last_sequence or (sequence == self.last_sequence and route != "/suspend"):
-                    return 200, {"seq": sequence}
+                    return 200, {"seq": sequence, "rumble": self.feedback(now)}
             elif route == "/suspend" or self.last_sequence >= 0:
                 raise ValueError("Missing sequence")
 
             if route == "/suspend":
                 self.output.write(NEUTRAL)
                 self.active = False
+                self.rumble_test_until = 0
+                self.output.reset_motors()
                 self.last_seen = now
                 self.last_sequence = sequence
-                return 200, {"seq": sequence}
+                return 200, {"seq": sequence, "rumble": self.feedback(now)}
 
             frame = parse_frame(data)
             if self.output.mode == "wheel":
@@ -168,7 +224,7 @@ class Controller:
             self.error = ""
             if sequence is not None:
                 self.last_sequence = sequence
-            return 200, {"seq": sequence}
+            return 200, {"seq": sequence, "rumble": self.feedback(now)}
 
     def receive_datagram(self, message):
         """Accept an authenticated, sequenced control frame from the LAN."""
@@ -179,10 +235,10 @@ class Controller:
             sequence = packet.get("seq")
             if type(sequence) is not int or not 0 <= sequence < 2**53:
                 return None
-            status, _ = self.post("/input", packet, packet.get("session"), transport="UDP")
+            status, feedback = self.post("/input", packet, packet.get("session"), transport="UDP")
             if status != 200:
                 return None  # Invalid tokens do not get a reply.
-            return json.dumps({"ack": sequence}, separators=(",", ":")).encode()
+            return json.dumps({"ack": sequence, "rumble": feedback["rumble"]}, separators=(",", ":")).encode()
         except (ValueError, TypeError, KeyError, OverflowError, UnicodeError):
             return None
         except OSError as error:
@@ -198,6 +254,8 @@ class Controller:
                     self.error = str(error)
                 else:
                     self.active = False
+                    self.rumble_test_until = 0
+                    self.output.reset_motors()
             if self.token and now - self.last_seen > SESSION_TIMEOUT and not self.active:
                 self.token = ""
 
@@ -235,10 +293,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def local_dashboard(self):
+        return (self.client_address[0] == "127.0.0.1" and
+                self.headers.get("Host") in {f"127.0.0.1:{self.server.server_port}",
+                                             f"localhost:{self.server.server_port}"})
+
     def do_GET(self):
-        local = (self.client_address[0] == "127.0.0.1" and
-                 self.headers.get("Host") in {f"127.0.0.1:{self.server.server_port}",
-                                              f"localhost:{self.server.server_port}"})
+        local = self.local_dashboard()
         if local and self.path == "/desktop":
             self.send(200, (ROOT / "web" / "desktop.html").read_bytes(), "text/html; charset=utf-8")
             return
@@ -266,7 +327,9 @@ class Handler(BaseHTTPRequestHandler):
                            "demo": controller.output.mode == "preview", "output": controller.output.mode,
                            "pedals": controller.output.pedals, "layout": controller.layout,
                            "name": controller.name, "rtt": controller.round_trip,
-                           "error": controller.error, "diagram": controller.diagram}
+                           "error": controller.error, "diagram": controller.diagram,
+                           "rumble": controller.feedback(time.monotonic()),
+                           "rumble_available": controller.output.rumble_available}
             self.send(200, json.dumps(payload).encode(), "application/json")
             return
         if self.path not in self.assets:
@@ -276,11 +339,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, (ROOT / "web" / name).read_bytes(), content_type + "; charset=utf-8")
 
     def do_POST(self):
-        if self.path not in ("/pair", "/input", "/release", "/suspend"):
+        if self.path not in ("/pair", "/input", "/release", "/suspend", "/rumble-test"):
             self.send(404, b"{}", "application/json")
             return
         scheme = "https" if self.server.secure else "http"
         if self.headers.get("Origin") != f"{scheme}://{self.headers.get('Host')}":
+            self.close_connection = True
+            self.send(403, b"{}", "application/json")
+            return
+        if self.path == "/rumble-test" and not self.local_dashboard():
             self.close_connection = True
             self.send(403, b"{}", "application/json")
             return
@@ -292,7 +359,10 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if type(data) is not dict:
                 raise ValueError("Invalid message")
-            status, payload = self.server.controller.post(self.path, data, self.headers.get("X-Session", ""))
+            if self.path == "/rumble-test":
+                status, payload = self.server.controller.test_rumble()
+            else:
+                status, payload = self.server.controller.post(self.path, data, self.headers.get("X-Session", ""))
         except (ValueError, TypeError, KeyError, OverflowError):
             status, payload = 400, {}
         except OSError as error:

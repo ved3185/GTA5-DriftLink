@@ -6,6 +6,8 @@ import subprocess
 import sys
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -86,10 +88,53 @@ class ReceiverTests(unittest.TestCase):
         self.send(1)
         self.assertEqual(self.controller.diagram[0][0], "A")
 
+    def test_rumble_feedback_revision(self):
+        self.controller.output._notification(None, None, 180, 70, 0, None)
+        first = json.loads(self.send(1))["rumble"]
+        self.assertEqual(first[:2], [180, 70])
+        same = json.loads(self.send(2))["rumble"]
+        self.assertEqual(first, same)
+        self.controller.output._notification(None, None, 0, 0, 0, None)
+        stopped = self.controller.post("/input", self.data(3), self.token)[1]["rumble"]
+        self.assertEqual(stopped[:2], [0, 0])
+        self.assertGreater(stopped[2], first[2])
+        self.controller.output._notification(None, None, 100, 255, 0, None)
+        self.assertEqual(json.loads(self.send(4))["rumble"][:2], [100, 255])
+        self.controller.expire(self.controller.last_seen + INPUT_TIMEOUT + .01)
+        self.assertEqual(self.controller.feedback(time.monotonic())[:2], [0, 0])
+        self.assertEqual(json.loads(self.send(5))["rumble"][:2], [0, 0])
+
+    def test_rumble_test_and_release(self):
+        self.assertEqual(self.controller.test_rumble()[0], 200)
+        self.assertEqual(json.loads(self.send(0))["rumble"][:2], [205, 105])
+        self.controller.rumble_test_until = time.monotonic() - .1
+        self.assertEqual(json.loads(self.send(1))["rumble"][:2], [0, 0])
+        self.controller.test_rumble()
+        self.controller.post("/release", {}, self.token)
+        self.assertEqual(self.controller.feedback(time.monotonic())[:2], [0, 0])
+        self.assertEqual(self.controller.test_rumble()[0], 409)
+
     def test_invalid_data(self):
         for message in [b'{}', b'[]', b'\xff', b'{"driftlink":22,"seq":true}']:
             self.assertIsNone(self.controller.receive_datagram(message))
 
+
+class DriverCallbackTests(unittest.TestCase):
+    def test_vigem_callback_registration_and_cleanup(self):
+        class Pad:
+            def register_notification(self, callback_function):
+                self.callback = callback_function
+            def unregister_notification(self):
+                self.unregistered = True
+        pad = Pad()
+        with patch.dict(sys.modules, {"vgamepad": SimpleNamespace(VX360Gamepad=lambda: pad)}):
+            output = Output(False)
+            self.assertTrue(output.rumble_available)
+            pad.callback(None, None, 201, 99, 1, None)
+            self.assertEqual(output.read_motors(), (201, 99))
+            output.close()
+            self.assertTrue(pad.unregistered)
+            self.assertEqual(output.read_motors(), (0, 0))
 
 class NetworkTests(unittest.TestCase):
     def test_lan_transport(self):
@@ -148,7 +193,14 @@ class NetworkTests(unittest.TestCase):
                 frame["seq"] = 94
                 request("/input", frame, token)
                 self.assertEqual(status()["transport"], "HTTP")
+                request("/rumble-test", {})
+                self.assertEqual(status()["rumble"][:2], [205, 105])
+                frame["seq"] = 95
+                udp.send(json.dumps(frame).encode())
+                ack = json.loads(udp.recv(128))
+                self.assertEqual(ack["rumble"][:2], [205, 105])
                 request("/suspend", {"seq":95}, token)
+                self.assertEqual(status()["rumble"][:2], [0, 0])
                 self.assertFalse(status()["paired"])
                 frame["seq"] = 96
                 udp.send(json.dumps(frame).encode())
