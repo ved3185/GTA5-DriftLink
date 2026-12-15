@@ -1,0 +1,27 @@
+name: Publish Driftlink version history
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: driftlink-version-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'ved3185/GTA5-DriftLink' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify and publish the nine Driftlink versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '936a2be47cd07cd2daefbd90dd1cb91a765b4e0d0edf28b4ef852c6900a138b5  Driftlink_release_import.zip' | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/driftlink-publication"
+          python3 -m zipfile -e Driftlink_release_import.zip "$RUNNER_TEMP/driftlink-publication"
+          python3 "$RUNNER_TEMP/driftlink-publication/publish.py"
