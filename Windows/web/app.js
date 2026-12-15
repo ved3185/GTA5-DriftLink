@@ -8,17 +8,20 @@ const connect = byId("connect");
 let endpoint = "";
 let outputMode = "";
 let rtt = 0;
+let telemetryAt = 0;
+let locked = false;
+const networkDelay = byId("networkDelay");
 let requestId = 0;
 const androidRequests = new Map();
 let diagram = [];
 let arranging = false;
 let positions = {};
-try { positions = JSON.parse(localStorage.getItem("driftlink-layouts-v2")) || {}; } catch {}
+try { positions = JSON.parse(localStorage.getItem("driftlink-layouts-v21")) || {}; } catch {}
 const statusText = byId("status");
 const setup = byId("setup");
 const tuning = byId("tuning");
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-const defaults = {range: 180, speed: 4, curve: 1, dead: 4, invert: false, haptics: true,
+const defaults = {range: 180, speed: 4, curve: 1, dead: 4, stickDead: 5, invert: false, haptics: true,
   throttle: "rt", brake: "lt", camera: "view", handbrake: "rb", clutch: "lb", shiftDown: "x", shiftUp: "b"};
 const labels = {up: "Up", down: "Down", left: "Left", right: "Right", menu: "Menu", view: "View",
   ls: "L3", rs: "R3", lb: "LB", rb: "RB", a: "A", b: "B", x: "X", y: "Y"};
@@ -26,7 +29,7 @@ const mappings = {...labels, lt: "LT", rt: "RT"};
 const profiles = Object.assign(Object.create(null), {street: {...defaults}, sim: {...defaults, range: 900, curve: 1.6, speed: 1.5},
   custom: {...defaults}});
 const builtIn = new Set(Object.keys(profiles));
-const limits = {range: [30, 900], speed: [1.5, 12], curve: [0.7, 1.6], dead: [0, 20]};
+const limits = {range: [30, 900], speed: [1.5, 12], curve: [0.7, 1.6], dead: [0, 20], stickDead: [0, 20]};
 let selectedProfile = "street";
 
 function readProfile(data) {
@@ -131,11 +134,14 @@ function stick(axis) {
     const radius = box.width * 0.43;
     const x = (event.clientX - box.x - box.width / 2) / radius;
     const y = (event.clientY - box.y - box.height / 2) / radius;
-    const scale = Math.max(1, Math.hypot(x, y));
-    Object.assign(entry, {axis, x: x / scale, y: -y / scale});
-    knob.style.transform = `translate(${entry.x * 70}%, ${-entry.y * 70}%)`;
+    const length = Math.hypot(x, y);
+    const scale = Math.max(1, length);
+    const deadZone = settings.stickDead / 100;
+    const adjusted = length <= deadZone ? 0 : Math.min(1, (length - deadZone) / (1 - deadZone)) / length;
+    Object.assign(entry, {axis, x: x * adjusted, y: -y * adjusted});
+    knob.style.translate = `${x / scale * 73}% ${y / scale * 73}%`;
   }
-  capture(node, update, update, (_, __, held) => { if (!held) knob.style.transform = ""; });
+  capture(node, update, update, (_, __, held) => { if (!held) knob.style.translate = ""; });
   return node;
 }
 
@@ -145,14 +151,28 @@ function pedal(label, key, channel = "") {
     node.classList.add("pedal");
     return node;
   }
-  const node = element("button", label, "control pedal");
-  capture(node, (event, entry) => Object.assign(entry, {trigger: key, channel, power: 1, y0: event.clientY}),
-    (event, entry) => { entry.power = clamp(1 - (event.clientY - entry.y0) / 42, 0, 1); },
-    (entry, released) => {
-      if (released && entry.power === 1 && performance.now() - entry.start < 95) {
-        taps.set(channel ? channel + ":" + key : key, entry.start + 95);
-      }
-    });
+  const node = element("button", "", "control pedal");
+  node.setAttribute("aria-label", label);
+  const caption = element("span", label, "pedal-label");
+  const level = channel ? element("span", "0%", "pedal-level") : null;
+  node.append(caption);
+  if (level) node.append(level);
+  function paint(power) {
+    node.style.setProperty("--pedal-fill", `${Math.round(power * 100)}%`);
+    if (level) level.textContent = `${Math.round(power * 100)}%`;
+  }
+  capture(node, (event, entry) => {
+    Object.assign(entry, {trigger: key, channel, power: 1, y0: event.clientY});
+    paint(1);
+  }, (event, entry) => {
+    entry.power = clamp(1 - (event.clientY - entry.y0) / 42, 0, 1);
+    paint(entry.power);
+  }, (entry, released, held) => {
+    if (!held) paint(0);
+    if (released && entry.power === 1 && performance.now() - entry.start < 95) {
+      taps.set(channel ? channel + ":" + key : key, entry.start + 95);
+    }
+  });
   node.dataset.pedal = key;
   node.dataset.input = channel || key;
   return node;
@@ -169,7 +189,12 @@ const pad = (...children) => group("pad", ...children);
 function clearInputs() {
   for (const {node} of touches.values()) node.classList.remove("held");
   touches.clear();
-  controls.querySelectorAll(".knob").forEach(knob => { knob.style.transform = ""; });
+  controls.querySelectorAll(".pedal").forEach(pedal => {
+    pedal.style.removeProperty("--pedal-fill");
+    const level = pedal.querySelector(".pedal-level");
+    if (level) level.textContent = "0%";
+  });
+  controls.querySelectorAll(".knob").forEach(knob => { knob.style.translate = ""; });
   taps.clear();
   degrees = 0;
   previousAngle = null;
@@ -213,7 +238,7 @@ function applyPositions() {
         saved[0] = x;
         saved[1] = y;
         (positions[layout] ??= {})[key] = saved;
-        try { localStorage.setItem("driftlink-layouts-v2", JSON.stringify(positions)); } catch {}
+        try { localStorage.setItem("driftlink-layouts-v21", JSON.stringify(positions)); } catch {}
         updateDiagram();
       };
     };
@@ -244,20 +269,34 @@ function render(next) {
   byId("drive").setAttribute("aria-pressed", String(next === "drive"));
   if (next === "gamepad") {
     controls.replaceChildren(
-      group("column side",
-        row(pedal("LT", "lt"), button("LB", "lb")),
-        stick("l"), pad(button("↑", "up"), button("←", "left"), button("→", "right"), button("↓", "down")),
-        row(button("L3", "ls"))),
-      group("column", row(button("View", "view"), button("Menu", "menu"))),
-      group("column side",
-        row(button("RB", "rb"), pedal("RT", "rt")),
-        pad(button("Y", "y"), button("X", "x"), button("B", "b"), button("A", "a")), stick("r"),
-        row(button("R3", "rs"))));
+      group("grip grip-left",
+        group("shoulders", pedal("LT", "lt"), button("LB", "lb")),
+        group("thumb-zone left-zone", stick("l"),
+          pad(button("↑", "up"), button("←", "left"), button("→", "right"), button("↓", "down"))),
+        group("stick-click", button("L3", "ls"))),
+      group("gamepad-center",
+        group("system-keys", button("View", "view"), button("Menu", "menu")),
+        element("img", "", "control-emblem"),
+        element("span", selectedProfileLabel(), "active-profile")),
+      group("grip grip-right",
+        group("shoulders", button("RB", "rb"), pedal("RT", "rt")),
+        group("thumb-zone right-zone",
+          pad(button("Y", "y"), button("X", "x"), button("B", "b"), button("A", "a")), stick("r")),
+        group("stick-click", button("R3", "rs"))));
+    const emblem = controls.querySelector(".control-emblem");
+    emblem.src = "/icon.svg";
+    emblem.alt = "";
     applyPositions();
     return;
   }
   const slider = element("div", "", "wheel stick");
-  const wheelFace = element("div", "Drag to steer", next === "wheel" ? "wheel-face" : "wheel-strip");
+  const wheelFace = element("div", "", next === "wheel" ? "wheel-face" : "wheel-strip");
+  if (next === "wheel") {
+    const hub = element("span", "", "wheel-hub");
+    wheelFace.append(hub);
+  } else {
+    wheelFace.append(element("span", "Touch steer"));
+  }
   slider.append(wheelFace);
   const angleReadout = element("output", "0°", "angle");
   angleReadout.id = "angle";
@@ -267,12 +306,32 @@ function render(next) {
     const rect = slider.getBoundingClientRect();
     entry.wheel = clamp((event.clientX - rect.left) / rect.width * 2 - 1, -1, 1);
   }
-  capture(slider, steerTouch, steerTouch);
-  const meter = element("meter");
+  if (next === "wheel") {
+    function wheelAngle(event) {
+      const box = slider.getBoundingClientRect();
+      return Math.atan2(event.clientY - box.top - box.height / 2,
+        event.clientX - box.left - box.width / 2) * 180 / Math.PI;
+    }
+    capture(slider, (event, entry) => {
+      entry.rotation = wheelAngle(event);
+      entry.wheel = steer;
+    }, (event, entry) => {
+      const angle = wheelAngle(event);
+      const delta = (angle - entry.rotation + 540) % 360 - 180;
+      entry.wheel = clamp(entry.wheel + delta / (settings.range / 2), -1, 1);
+      entry.rotation = angle;
+    });
+  } else {
+    capture(slider, steerTouch, steerTouch);
+  }
+
+  const meter = element("div", "", "steer-axis");
   meter.id = "steering";
-  meter.min = -1;
-  meter.max = 1;
-  meter.value = 0;
+  meter.setAttribute("role", "meter");
+  meter.setAttribute("aria-valuemin", "-100");
+  meter.setAttribute("aria-valuemax", "100");
+  meter.setAttribute("aria-valuenow", "0");
+  meter.append(element("span", "", "steer-marker"));
   meter.setAttribute("aria-label", "Steering position");
   const motion = element("button", tilt ? "Tilt on" : "Enable tilt");
   motion.setAttribute("aria-pressed", String(tilt));
@@ -320,15 +379,19 @@ function render(next) {
     }
   };
   controls.replaceChildren(
-    group("column",
-      pedal("Brake", settings.brake, "brake"), pedal("Clutch", settings.clutch, "clutch"),
-      row(button("Shift −", settings.shiftDown, true)),
-      row(button("Look back", "rs"), button("Menu", "menu"))),
-    group("column", slider, angleReadout, meter, row(motion, recenter), hint),
-    group("column",
-      pedal("Throttle", settings.throttle, "throttle"), pedal("Handbrake", settings.handbrake, "handbrake"),
-      row(button("Shift +", settings.shiftUp, true)),
-      row(button("Exit car", "y"), button("Camera", settings.camera))));
+    group("drive-grip drive-left",
+      group("shift-row", button("Shift −", settings.shiftDown, true)),
+      group("pedal-bank", pedal("Clutch", settings.clutch, "clutch"),
+        pedal("Brake", settings.brake, "brake")),
+      group("accessory-row", button("Look back", "rs"), button("Menu", "menu"))),
+    group("drive-center",
+      group("steer-display", angleReadout, meter), slider,
+      group("motion-keys", motion, recenter), hint),
+    group("drive-grip drive-right",
+      group("shift-row", button("Shift +", settings.shiftUp, true)),
+      group("pedal-bank", pedal("Throttle", settings.throttle, "throttle"),
+        pedal("Handbrake", settings.handbrake, "handbrake")),
+      group("accessory-row", button("Exit car", "y"), button("Camera", settings.camera))));
   applyPositions();
 }
 
@@ -400,7 +463,9 @@ function getFrame(now) {
     const step = settings.speed * Math.min(0.06, (now - tickAt) / 1000);
     steer += clamp(desired - steer, -step, step);
     frame.lx = steer;
-    byId("steering").value = steer;
+    const axis = byId("steering");
+    axis.style.setProperty("--steering", `${50 + steer * 50}%`);
+    axis.setAttribute("aria-valuenow", String(Math.round(steer * 100)));
     const displayAngle = Math.round(steer * settings.range / 2);
     byId("angle").textContent = `${displayAngle}°`;
     if (layout === "wheel") controls.querySelector(".wheel-face").style.rotate = `${displayAngle}deg`;
@@ -445,6 +510,8 @@ async function post(path, data, session = "") {
 }
 
 function status(message, connected = false) {
+  networkDelay.hidden = !connected;
+  if (!connected) networkDelay.textContent = "";
   statusText.textContent = message;
   statusText.classList.toggle("connected", connected);
 }
@@ -473,13 +540,17 @@ setInterval(async () => {
     const started = performance.now();
     const response = await post("/input", frame, session);
     rtt = Math.round(performance.now() - started);
+    if (session === token && started - telemetryAt > 400) {
+      networkDelay.textContent = `${rtt} ms`;
+      telemetryAt = started;
+    }
     if (!response.ok) throw new Error("Controller session ended");
   } catch {
     if (session === token) release("Disconnected · Pair again in Settings");
   } finally {
     pending = false;
   }
-}, 25);
+}, 16);
 
 byId("pairing").onsubmit = async event => {
   event.preventDefault();
@@ -509,7 +580,8 @@ byId("pairing").onsubmit = async event => {
     }
     pin.value = "";
     setup.close();
-    status("Connected · " + outputMode, true);
+    status("Connected", true);
+    android?.setImmersive?.(true);
     if (outputMode === "wheel" && layout === "gamepad") render("drive");
     void keepAwake();
   } catch {
@@ -519,19 +591,50 @@ byId("pairing").onsubmit = async event => {
   }
 };
 
-byId("preview").onclick = () => { setup.close(); status("Preview mode"); };
-byId("gamepad").onclick = () => render("gamepad");
-byId("drive").onclick = () => render("drive");
-byId("wheel").onclick = () => render("wheel");
-byId("arrange").onclick = () => {
-  arranging = !arranging;
+byId("preview").onclick = () => {
+  setup.close();
+  status("Preview mode");
+  android?.setImmersive?.(true);
+};
+function setArranging(active) {
+  arranging = active;
   byId("arrange").setAttribute("aria-pressed", String(arranging));
+  byId("arrange").textContent = arranging ? "Done arranging" : "Arrange";
   byId("arrangeTools").hidden = !arranging;
+}
+
+function selectLayout(next) {
+  setArranging(false);
+  render(next);
+}
+
+byId("gamepad").onclick = () => selectLayout("gamepad");
+byId("drive").onclick = () => selectLayout("drive");
+byId("wheel").onclick = () => selectLayout("wheel");
+const arrangeButton = byId("arrange");
+function toggleArrange() {
+  setArranging(!arranging);
   render(layout);
+}
+// A touch following a captured drag can have its synthesized click suppressed.
+arrangeButton.addEventListener("pointerup", event => {
+  if (event.pointerType === "touch") toggleArrange();
+});
+arrangeButton.onclick = event => {
+  if (event.pointerType !== "touch") toggleArrange();
+};
+byId("controlLock").onclick = () => {
+  locked = !locked;
+  const button = byId("controlLock");
+  button.setAttribute("aria-pressed", String(locked));
+  button.textContent = locked ? "Unlock layout" : "Lock layout";
+  button.setAttribute("aria-label", button.textContent);
+  if (arranging) byId("arrange").click();
+  for (const id of ["arrange", "gamepad", "drive", "wheel", "connect", "settings"]) byId(id).disabled = locked;
 };
 byId("resetLayout").onclick = () => {
   delete positions[layout];
-  try { localStorage.setItem("driftlink-layouts-v2", JSON.stringify(positions)); } catch {}
+  try { localStorage.setItem("driftlink-layouts-v21", JSON.stringify(positions)); } catch {}
   render(layout);
 };
 window.addEventListener("resize", () => {
@@ -587,10 +690,19 @@ function saveProfiles() {
   } catch {}
 }
 
+function profileLabel(key) {
+  const names = {street: "Street", sim: "Simulator", custom: "Custom"};
+  return Object.hasOwn(names, key) ? names[key] : key;
+}
+
+function selectedProfileLabel() {
+  return profileLabel(selectedProfile);
+}
+
 function showSettings() {
   const profileField = byId("profile");
   profileField.replaceChildren(...Object.keys(profiles).map(key =>
-    new Option({street: "Street", sim: "Simulator", custom: "Custom"}[key] || key, key)));
+    new Option(profileLabel(key), key)));
   byId("deleteProfile").disabled = builtIn.has(selectedProfile);
   byId("profile").value = selectedProfile;
   for (const [key, initial] of Object.entries(defaults)) {

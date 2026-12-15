@@ -54,6 +54,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private Sensor steeringSensor;
     private boolean motionRequested;
     private boolean foreground;
+    private boolean immersiveMode;
     private long lastSensorMs;
     private final float[] rotation = new float[9];
     private final float[] gravity = new float[3];
@@ -68,7 +69,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         if (steeringSensor == null) steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
         if (steeringSensor == null) steeringSensor = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         web = new WebView(this);
-        web.setBackgroundColor(Color.rgb(16, 21, 29));
+        web.setBackgroundColor(Color.rgb(12, 16, 23));
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
@@ -141,6 +142,17 @@ public final class MainActivity extends Activity implements SensorEventListener 
         super.onDestroy();
     }
 
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) refreshFullscreen();
+    }
+
+    private void refreshFullscreen() {
+        getWindow().getDecorView().setSystemUiVisibility(immersiveMode
+            ? View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN |
+              View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0);
+    }
+
     private void updateSensor() {
         sensors.unregisterListener(this);
         gravityReady = false;
@@ -188,13 +200,11 @@ public final class MainActivity extends Activity implements SensorEventListener 
         }
 
         @JavascriptInterface public void immersive() {
-            runOnUiThread(() -> {
-                View decor = getWindow().getDecorView();
-                int current = decor.getSystemUiVisibility();
-                decor.setSystemUiVisibility(current == 0
-                    ? View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN |
-                      View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0);
-            });
+            runOnUiThread(() -> { immersiveMode = !immersiveMode; refreshFullscreen(); });
+        }
+
+        @JavascriptInterface public void setImmersive(boolean enabled) {
+            runOnUiThread(() -> { immersiveMode = enabled; refreshFullscreen(); });
         }
 
         @JavascriptInterface public void screenPin() {
