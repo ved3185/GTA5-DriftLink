@@ -1,58 +1,136 @@
-# Driftlink 1.0
+# Driftlink — phone controller for GTA V on Windows
 
-Driftlink turns an iPhone or Android browser into a controller for a Windows 10 or 11 PC. It runs over your local network and presents a virtual Xbox 360 controller to games. Use **Gamepad** for GTA V on foot, driving, and navigating menus. Use **Drive** for dedicated pedals and tilt or touch steering. No game files need to be installed or changed by Driftlink.
+[![Latest source](https://img.shields.io/badge/source-3.0.3-347eff)](Driftlink_Personal_3.0.3_Windows.zip)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)](SETUP.md)
+[![Android](https://img.shields.io/badge/Android-8%2B-3DDC84)](SETUP.md)
 
-## Start playing with touch controls
+Turn your Android phone into a touch and motion controller for PC games. Driftlink's personal controller layouts include **Gamepad**, **Racepad**, and **Wheel**, plus an adjustable steering profile, customizable controls, vibration and a live Windows input monitor.
 
-1. Extract the entire ZIP into one folder on your Windows laptop. Install [64-bit Python 3.12](https://www.python.org/downloads/windows/) if needed.
-2. Install the driver from the [official ViGEmBus 1.22.0 release](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0) if you do not already have ViGEmBus. Installing the driver requires Windows administrator approval. This is the final release of the retired project. Then run **Setup-Windows.cmd** to install the companion dependencies. The companion targets x64 Windows. Windows ARM has not been validated.
-3. Run **Start-Driftlink.cmd** and leave its window open. If Windows Firewall asks, allow Python on your **private** network. Your phone and laptop should be on the same Wi-Fi. Guest Wi-Fi may block traffic between devices.
-4. Open the PC dashboard that appears in your browser. Scan the Wi-Fi QR code with the phone camera or type the displayed address in Safari on iPhone or Chrome on Android. Enter the eight-digit code displayed on the PC.
-5. Move a stick and press a button. The PC dashboard shows what the phone sent. Open **Win + R → joy.cpl**, select the Xbox 360 controller, and open **Properties** to confirm that Windows sees the inputs too.
-6. Start GTA V with Driftlink already running. Select **Gamepad** on the phone. Start in Story Mode to verify movement, camera, acceleration and braking. GTA V gameplay and GTA Online compatibility were not tested in this build.
+> **Experimental personal project.** GTA V is the intended use case, but physical Windows driver output, Android motion and vibration, and campus-network connectivity are not certified. Use GTA V Story Mode first. This independent project is not affiliated with Rockstar Games, Microsoft, Android, Tailscale or Gyropad.
 
-The displayed IP can change after switching networks. If several addresses are listed, use the laptop's Wi-Fi IPv4 address from `ipconfig`. If pairing fails on a school, guest or hotel network, try your own router or a Windows mobile hotspot. For USB networking, turn on USB tethering or Personal Hotspot over USB if supported by your phone and Windows setup, then use the laptop's address on that connection. USB tethering is implemented through the same IP connection and needs a hardware check.
+![Driftlink gamepad preview](phone-gamepad.jpg)
 
-## Drive mode
+## Download
 
-- **Throttle and brake** use RT and LT. Touch for full pressure and drag downward for partial pressure.
-- **Handbrake** starts at RB. **Clutch and shift paddles** are configurable Xbox mappings for games that let you bind those controls. GTA V's standard control scheme does not provide manual clutch or gear shift bindings.
-- **Drag to steer** works on Wi-Fi immediately. **Enable tilt** uses the browser's orientation data and requires trusted HTTPS.
-- **Center** sets your current phone position as neutral. Hold the phone up like a wheel before centering. Left/right feel can be flipped in settings.
-- Set lock-to-lock range between 30° and 900°, steering speed, steering curve and dead zone. A 900° setting describes the total range of the virtual wheel. The full range can take more than one phone rotation.
-- **Street**, **Simulator**, and **Custom** save separately in the phone browser. Export and import Driftlink JSON profiles in Settings. Import loads into Custom.
-- Haptics for gear paddles and steering center use browser vibration where available. Browser support varies, particularly on iPhone. Fullscreen and keeping the screen awake also depend on the browser. On iPhone, Safari's Add to Home Screen or iOS Guided Access can help keep the controls available.
+| File | Purpose |
+| --- | --- |
+| [Windows 3.0.3 complete bundle](Driftlink_Personal_3.0.3_Windows.zip) | **Recommended.** Combines the original Windows 3.0.1 release with the 3.0.2 firewall repair and 3.0.3 USB Direct patch. |
+| [Android 3.0 APK](Driftlink_Personal_3.0_Android.apk) | Native phone controller; unchanged by later Windows-only patches. |
+| [USB Direct patch 3.0.3](Driftlink_USB_Direct_3.0.3.zip) | Add USB Direct to an existing compatible install. |
+| [Tailscale repair 3.0.2](Driftlink_Tailscale_Repair_3.0.2.zip) | Optional Windows network diagnostic and scoped firewall repair. |
+| [Self-hostable relay 3.0](Driftlink_Personal_3.0_Relay.zip) | Optional HTTPS/WebSocket relay for your own server. |
 
-## Enable tilt on iPhone or Android
+GitHub file pages include a **Download raw file** option. For older versions, see [all original downloads ](#development-history) and the [changelog](CHANGELOG.md). Verify archive hashes with [SHA-256 checksums](SHA256SUMS.txt).
 
-The default HTTP address supports touch input. Motion sensing requires a trusted HTTPS connection. This is a one-time setup per laptop and phone, with certificate regeneration if your laptop's Wi-Fi IP changes.
+## Quick start
 
-1. On Windows, download [mkcert](https://github.com/FiloSottile/mkcert/releases), rename the Windows x64 binary to `mkcert.exe`, and place it beside **Start-Driftlink.cmd**.
-2. In PowerShell opened in that folder, run the following using your laptop's actual Wi-Fi IPv4 address in place of `192.168.1.50`.
+1. Extract the latest Windows ZIP. Open `Driftlink_Personal/Windows`.
+2. Install standard [64-bit Python for Windows](https://www.python.org/downloads/windows/) with pip and Tcl/Tk (3.12 recommended). Install the [ViGEmBus 1.22.0 driver](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0) if Xbox output is needed. The driver is retired; use only its official release and approve the installer on your own PC.
+3. Run `Setup-Windows.cmd`, then `Start-Driftlink.cmd`.
+4. Select **Preview** to check pairing without drivers, or **Xbox gamepad** for GTA V. Start receiver.
+5. Install the Android APK, open Driftlink, choose a connection mode and enter the PC address and current pairing code.
+6. Confirm input changes in the Windows monitor and run `joy.cpl` to check the virtual controller before starting GTA V.
 
-   ```powershell
-   .\mkcert.exe -install
-   .\mkcert.exe -cert-file driftlink-cert.pem -key-file driftlink-key.pem 192.168.1.50 127.0.0.1 localhost
-   .\mkcert.exe -CAROOT
-   ```
+### Connection modes
 
-3. The last command prints a directory. Copy only **rootCA.pem** from that directory to your own phone. Do not copy **rootCA-key.pem** or **driftlink-key.pem**. Install the public CA in your phone's certificate settings. On iPhone, install the downloaded profile, then enable its full trust in **Settings → General → About → Certificate Trust Settings**. On Android, use **Install a certificate → CA certificate** in Settings and open Chrome. For screenshots and platform details, see [mkcert's mobile notes](https://github.com/FiloSottile/mkcert#mobile-devices).
-4. Restart **Start-Driftlink.cmd**. It sees the two PEM files and switches to HTTPS. Open the HTTPS link whose IP matches the certificate. Confirm that the browser accepts the certificate and then pair again. Select **Drive → Enable tilt**, approve the motion prompt if shown, and tap **Center**.
+| Mode | What it needs | Notes |
+| --- | --- | --- |
+| Local Wi-Fi / USB tethering | Trusted private network or personal USB network adapter | Native Android; UDP with HTTP fallback. |
+| Private VPN (Tailscale) | Both devices on an authorized private tailnet | Different Wi-Fi networks possible; permits may vary. |
+| Smart connect | Direct address + configured relay invitation | Tries direct and falls back to the encrypted relay. |
+| Internet relay | Self-hosted trusted HTTPS relay | Private invite; the relay is **not deployed** by this repo. |
+| USB Direct (3.0.3) | USB data cable + official ADB + debugging authorization | **No shared Wi-Fi, VPN or tethering required.** Browser controller; native game rumble unavailable. |
 
-If organization policy blocks trusted certificates or if the browser won't deliver orientation events, touch steering is available. Keep the browser in the foreground. Driftlink releases all axes and buttons after a connection interruption and clears the session if it misses inputs for about 400 ms. Pair again under Settings after switching apps or losing the connection. Use your own Wi-Fi since the default HTTP session is unencrypted. Neither the controller nor the dashboard uses an online account or external server.
+### USB Direct for restricted Wi-Fi
 
-## Preview without the Windows driver
+Stop your ordinary receiver. Follow [USB Direct setup](USB_DIRECT.md) to install official ADB and authorize your phone. Run `Start-USB-Direct.cmd` instead of the regular launcher. Choose Xbox output or Preview. On your phone open **http://127.0.0.1:8765/** and enter the current PIN. Keep the launcher open. Turn USB debugging off when finished. No Windows public-network firewall rule is needed for this mode.
 
-Run `python companion.py --demo` with Python 3.11 or later. Open the printed controller link and use the pairing code. The dashboard shows incoming inputs in demo mode, but no system controller is created. QR codes appear if the optional `qrcode` package is installed.
+## Features and screenshots
 
-## Relationship to Gyropad
+The following are **actual interface captures from the recovered source**, rendered in a virtual desktop/browser with preview data. They are not photographs from physical Windows or Android hardware. Demo address and PIN are not live credentials.
 
-Gyropad's [Google Play listing](https://play.google.com/store/apps/details?id=com.sharperstudio.gyropad), [PC documentation](https://bilalshakoor.github.io/Gyropad/pc/), and [release notes](https://github.com/BilalShakoor/Gyropad/releases) describe a racing layout, a full gamepad layout, tilt tuning, Wi-Fi and USB, profiles, a Windows monitor, and vJoy integration. Driftlink implements the first six areas through a browser and an Xbox-compatible output. The attached Windows installer was inspected as a file to identify its format. Driftlink has its own code and controls.
+| Gamepad | Racepad |
+| --- | --- |
+| ![Gamepad](phone-gamepad.jpg) | ![Racepad](phone-racepad.jpg) |
+| **Wheel** | **Steering settings** |
+| ![Wheel](phone-wheel.jpg) | ![Settings](phone-settings.jpg) |
 
-Remaining differences include a standalone native phone app, automatic discovery by PC name, direct vJoy/DirectInput wheel output, a drag-and-drop layout editor, the original's sensor-fusion pipeline, Windows game rumble, and the truck simulator mouse fix. Driftlink reads the phone browser's OS-provided orientation and does not force an accelerometer fallback if the browser supplies no orientation events.
+![Windows companion preview](windows-companion.jpg)
 
-## Original release files
+[Connection options and pairing screenshots](SCREENSHOTS.md)
 
-[Downloads for 1.0](downloads/v1.0/) — Original browser controller and Windows receiver.
+- Analog sticks, D-pad, face buttons, triggers and shoulder buttons.
+- Dedicated driving pedals, gear shifts, touch steering and gyro tilt.
+- Wheel sensitivity (50–250%), steering range, curve, speed and dead zone.
+- Native Android game-rumble feedback for Xbox output; strength and 6–30 Hz light-motor pulse-envelope rate.
+- Arrange and lock layouts; save, import and export steering profiles.
+- Automatic safe input release on communication loss, reconnect handling and latency display.
+- Windows preview output and optional vJoy steering-wheel mode for compatible DirectInput games.
 
-Recovered release imported from the original build archive; physical hardware validation is separate.
+## Development history
+
+| Version | Windows download | Android / patch |
+| --- | --- | --- |
+| 1.0 | [Original Windows ZIP](Driftlink_1.0_Windows.zip) | Browser |
+| 2.0 | [Personal Windows ZIP](Driftlink_Personal_Windows.zip) | [Android APK](Driftlink_Personal_Android.apk) |
+| 2.1 | [Windows ZIP](Driftlink_Personal_2.1_Windows.zip) | [Android APK](Driftlink_Personal_2.1_Android.apk) |
+| 2.2 | [Windows ZIP](Driftlink_Personal_2.2_Windows.zip) | [Android APK](Driftlink_Personal_2.2_Android.apk) |
+| 2.3 | [Windows ZIP](Driftlink_Personal_2.3_Windows.zip) | [Android APK](Driftlink_Personal_2.3_Android.apk) |
+| 3.0 | [Windows ZIP](Driftlink_Personal_3.0_Windows.zip) | [Android APK](Driftlink_Personal_3.0_Android.apk) · [Relay ZIP](Driftlink_Personal_3.0_Relay.zip) |
+| 3.0.1 | [Windows ZIP](Driftlink_Personal_3.0.1_Windows.zip) | Windows hotfix |
+| 3.0.2 | [Network repair](Driftlink_Tailscale_Repair_3.0.2.zip) | Windows patch |
+| 3.0.3 | [Combined Windows ZIP](Driftlink_Personal_3.0.3_Windows.zip) | [USB Direct patch](Driftlink_USB_Direct_3.0.3.zip) |
+
+All original release archives are preserved without changing their bytes. The newest combined Windows ZIP is a convenience assembly of the base release and later patches. See the [changelog](CHANGELOG.md) for features and dates.
+
+## Full source-code history
+
+[Download the Git bundle](GTA5-DriftLink_Full_History.bundle) to obtain the complete source repository with **nine chronological source commits and nine version tags** (v1.0 through v3.0.3). This preserves source diffs, tags, original archives, documentation and screenshot folders despite the web uploader's flat release-file layout.
+
+With Git installed, place the downloaded bundle in the current directory and run:
+
+```sh
+git clone GTA5-DriftLink_Full_History.bundle GTA5-DriftLink-source
+cd GTA5-DriftLink-source
+git log --oneline --reverse
+git tag
+```
+
+The source and tests are also inside the combined Windows ZIP. The GitHub web upload commits archive the release files; the downloadable bundle preserves the complete source-by-source history. Import commit dates do not claim to be the original build dates.
+
+## Documentation
+
+- [Installation and daily use](SETUP.md)
+- [USB Direct setup](USB_DIRECT.md)
+- [Connections and troubleshooting](TROUBLESHOOTING.md)
+- [Architecture and security](ARCHITECTURE.md)
+- [Screenshots and project evolution](SCREENSHOTS.md)
+- [Changelog](CHANGELOG.md)
+- [Relay deployment](RELAY_SETUP.md)
+- [Validation and limitations](VALIDATION.md)
+
+## Source and testing
+
+```text
+Windows/       Python receiver, desktop app, launchers, controller web UI
+Android/       Android Java activity, manifest and APK build script
+Relay/         Optional HTTPS/WebSocket relay service and deployment files
+Tests/         Receiver, transport and startup regression tests
+docs/          Guides and actual preview screenshots
+downloads/     Original versioned ZIPs/APKs, patches and checksums
+```
+
+In the downloaded source repository or extracted combined Windows ZIP, run from the project root after installing Python dependencies:
+
+```sh
+python -m pip install cryptography websockets
+python -m unittest discover -s Tests -v
+```
+
+**27 regression tests passed** at the 3.0.3 integration check. Tests cover safe input, replay protection, receiver pairing, launcher fallback and simulated ADB. The actual USB cable, Windows virtual gamepad, GTA V and phone sensor behavior still need device validation.
+
+Android source builds need the Android 35 SDK/platform tools and a developer's own signing credentials (see [architecture guide](ARCHITECTURE.md)). Private keystores, signing passwords, relay invites and real pairing codes are intentionally excluded.
+
+## Credits
+
+Created for Ved Vishal Patel's personal controller project. Third-party drivers and platform tools must be obtained from their respective official projects. No third-party game files or proprietary controller installer are included. No open-source license has been selected in this repository.
