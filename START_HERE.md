@@ -1,4 +1,4 @@
-# Driftlink Personal 3.0.1 (Windows hotfix)
+# Driftlink Personal 3.0.2 (Windows network patch)
 
 Driftlink Personal is a two-app controller. The Android APK contains its own controls and reads the phone’s motion sensors. The Windows companion receives those controls over your local network. It has a live monitor and outputs Xbox gamepad or vJoy inputs, depending on your selection.
 
@@ -86,3 +86,6 @@ Install [vJoy](https://github.com/BrunnerInnovation/vJoy/releases). In Configure
 | Ry | Handbrake |
 
 The Windows window mirrors the phone control positions and shows active controls. **Save diagnostics** writes a local text file without the pairing PIN. The custom button editor is on the phone. Windows output requires the respective third-party driver and has not been hardware-tested here. Simulator-specific automatic game detection, game-driven force feedback, and the truck simulator mouse fix are outside this build.
+
+## 3.0.2 network repair
+Run Windows/Repair-Tailscale.cmd after starting the receiver; see Windows/TAILSCALE_REPAIR_README.txt. Android 3.0 is unchanged.
